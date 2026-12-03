@@ -26,7 +26,7 @@ version = 1
 
 [write]
 default = "ask"
-allow_paths = ["{work}/**", "C:/work/**", "C:/tmp/**"]
+allow_paths = ["{work}/**", "C:/work/**", "C:/tmp/allowed/**"]
 deny_paths = ["/etc/shadow", "C:/etc/shadow"]
 
 [protected]
@@ -207,8 +207,8 @@ fn security_negative_path_and_flavor_escapes_never_allow() {
         "from pathlib import PureWindowsPath\n(PureWindowsPath('C:/work') / 'D:/evil.txt').write_text('x')",
         "from pathlib import PureWindowsPath\n(PureWindowsPath('C:/work') / '/Windows/System32/x').write_text('x')",
         "from pathlib import PureWindowsPath\n(PureWindowsPath('C:/work') / '//host/share/x').write_text('x')",
-        // POSIX flavor MUST NOT discard LHS on 'C:/tmp/ok' (even though C:/tmp/** is allowed!)
-        "from pathlib import PurePosixPath\n(PurePosixPath('/etc') / 'C:/tmp/ok').write_text('x')",
+        // POSIX flavor MUST NOT discard LHS on 'C:/tmp/allowed/ok' (even though C:/tmp/allowed/** is allowed!)
+        "from pathlib import PurePosixPath\n(PurePosixPath('/etc') / 'C:/tmp/allowed/ok').write_text('x')",
         // Mixed flavor fails closed
         "from pathlib import PurePosixPath, PureWindowsPath\n(PurePosixPath('$W') / PureWindowsPath('out.txt')).write_text('x')",
     ] {

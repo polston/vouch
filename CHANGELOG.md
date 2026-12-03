@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.70.1 (2026-12-03)
+
+
+### Bug Fixes
+
+* **Narrow Windows allow_paths test fixture in python_path_resolution_test so parent-directory traversal tests stay outside allowed paths on Windows CI**
+  - **Problem & Explanation:** Narrow Windows allow_paths test fixture in python_path_resolution_test so parent-directory traversal tests stay outside allowed paths on Windows CI.
+  - **Example Scenario:** Verified through automated test suite and regression coverage.
+  - **Delta:**
+    - *Configuration Delta:* Unchanged.
+    - *Behavior Contrast:* Before: unmodeled or unhandled. After: evaluated and enforced according to updated specification.
+
 ## 0.70.0 (2026-12-03)
 
 
