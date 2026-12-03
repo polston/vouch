@@ -135,6 +135,7 @@ fn test_runas_wrapped_command_location() {
         by_reference: false,
         env_assigns: Default::default(),
         is_intra_command_function: false,
+        arg_exprs: Default::default(),
     };
 
     let ex = vouch::guards::expand_wrappers_with_sources(

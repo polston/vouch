@@ -326,6 +326,14 @@
             "$ref": "#/$defs/HereWrite"
           }
         },
+        "immutable_result": {
+          "description": "Whether the Python object returned by this callable is immutable, so\ncalling methods on a local variable bound to its result preserves the\nvariable's origin and value expression instead of invalidating it.\nApplies only to `python:` entries. `None` means the entry did not say;\n`Some(false)` explicitly retracts a shipped claim during an overlay.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
         "invokes_methods": {
           "description": "Parameters that receive an object whose own methods are called by the callee\n(e.g. `datetime.now(tz)` calls methods on `tz`). Distinct from `callback_args`\n(which asserts callable invocation) and `writes_via_handle` (which asserts file writing).",
           "type": "array",
@@ -535,6 +543,25 @@
           "items": {
             "type": "string"
           }
+        },
+        "value_attrs": {
+          "description": "Pure attribute projections exposed by the Python object this callable\nproduces, mapping attribute names (ASCII identifiers) to closed\nprojection operations (`\"path_parent\"`). Applies only to `python:`\nentries. `None` preserves the base claim; `Some({})` retracts it.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": null
+        },
+        "value_op": {
+          "description": "Pure Python value operation evaluated statically by `guards` when all\ninputs are statically known positional arguments (no keywords or\nstarred arguments). Closed set: `\"none\"`, `\"path_construct\"`,\n`\"posix_path_construct\"`, `\"windows_path_construct\"`, `\"path_join\"`,\n`\"path_join_method\"`, `\"to_str\"`. Applies only to `python:` entries\n(`\"path_join_method\"` additionally requires method-shaped `python:.<name>`\nentries). `None` preserves the base claim; `Some(\"none\")` retracts it.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         },
         "value_options": {
           "description": "Options that consume the following token. Needed to find the subcommand.",

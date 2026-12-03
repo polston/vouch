@@ -62,6 +62,7 @@ fn firing_cmd(head: &str, rule: &Rule) -> Cmd {
         env_assigns: Default::default(),
         is_intra_command_function: false,
         expandable_args: Default::default(),
+        arg_exprs: Default::default(),
     }
 }
 
@@ -79,6 +80,7 @@ fn bare(head: &str) -> Cmd {
         env_assigns: Default::default(),
         is_intra_command_function: false,
         expandable_args: Default::default(),
+        arg_exprs: Default::default(),
     }
 }
 

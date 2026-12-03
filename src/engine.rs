@@ -6946,7 +6946,7 @@ fn cd_timeline(
         // (`cd "-P" <dir>`) the destination and never looked at the real path
         // after it. Resolving first is the §8 chain these tokens were missing.
         let effective = crate::guards::effective_args(prog, c);
-        let unread_destination = effective
+        let mut unread_destination = effective
             .unread
             .iter()
             .any(|index| !effective.padding.contains(index));
@@ -6955,7 +6955,17 @@ fn cd_timeline(
             .iter()
             .enumerate()
             .filter(|(index, _)| !effective.padding.contains(index))
-            .map(|(_, arg)| resolve(c, arg))
+            .map(|(index, arg)| {
+                if lang == "python"
+                    && !c.expandable_args.contains(&index)
+                    && !crate::guards::is_safe_python_chdir_literal(arg)
+                {
+                    unread_destination = true;
+                    crate::python::MARKER.to_string()
+                } else {
+                    resolve(c, arg)
+                }
+            })
             .collect();
         // ONE candidate walk per directory change, stored with the event —
         // it builds a merged option list and classifies every token, so

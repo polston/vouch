@@ -45,7 +45,11 @@
 //! arguments in order, resolved to literal text where that is possible and
 //! left holding the `$?`/`$name` marker where it is not — or `$**` for a
 //! nameless `**` unpack, which is a slot with no readable text for a
-//! different reason and is deliberately its own token. That is deliberately
+//! different reason and is deliberately its own token. Non-literal path and
+//! call expressions are also recorded structurally on `Cmd::arg_exprs` so
+//! `guards` can evaluate knowledge-declared pure operations (`value_op`,
+//! `value_attrs`, `immutable_result`) without baking any API names into this
+//! scanner. That is deliberately
 //! the same shape a shell command produces, so the snippet goes through the
 //! existing guards, `written_paths`, and `[write]` rules rather than through
 //! a second decision path of its own.
@@ -308,20 +312,27 @@ fn binding_names(e: &ast::Expr, names: &mut std::collections::HashSet<String>) {
 /// marker so it arrives at the engine as an UNRESOLVED value instead of a
 /// confident answer. An f-string is the Python spelling of `"$d/x.json"` and
 /// is treated as one.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ArgumentValue {
     text: String,
     readable: bool,
     indexed: Option<crate::syntax::IndexedValueRef>,
+    /// True for mutable container literals (`List`) so a method call on an
+    /// alias clears cached container text while preserving immutable scalars.
+    mutable: bool,
 }
 
 impl ArgumentValue {
     fn readable(text: impl Into<String>) -> Self {
-        Self { text: text.into(), readable: true, indexed: None }
+        Self { text: text.into(), readable: true, indexed: None, mutable: false }
+    }
+
+    fn readable_mutable(text: impl Into<String>) -> Self {
+        Self { text: text.into(), readable: true, indexed: None, mutable: true }
     }
 
     fn unread(text: impl Into<String>) -> Self {
-        Self { text: text.into(), readable: false, indexed: None }
+        Self { text: text.into(), readable: false, indexed: None, mutable: false }
     }
 
     fn indexed(name: String, index: usize) -> Self {
@@ -329,7 +340,106 @@ impl ArgumentValue {
             text: MARKER.to_string(),
             readable: false,
             indexed: Some(crate::syntax::IndexedValueRef { name, index }),
+            mutable: false,
         }
+    }
+}
+
+/// Depth and node-count caps for structural `ValueExpr` trees so chained
+/// self-reassignments (`p = p / p`) cannot blow up exponentially.
+const MAX_EXPR_DEPTH: usize = 32;
+const MAX_EXPR_NODES: usize = 128;
+
+fn value_expr_metrics(expr: &crate::syntax::ValueExpr) -> (usize, usize) {
+    use crate::syntax::ValueExpr;
+    match expr {
+        ValueExpr::Str(_) | ValueExpr::Indexed(_) => (1, 1),
+        ValueExpr::StrAdd(l, r) | ValueExpr::TrueDiv(l, r) => {
+            let (ld, ln) = value_expr_metrics(l);
+            let (rd, rn) = value_expr_metrics(r);
+            (1 + ld.max(rd), 1 + ln + rn)
+        }
+        ValueExpr::FString(parts) => {
+            let mut max_d = 0;
+            let mut nodes = 1;
+            for part in parts {
+                let (d, n) = value_expr_metrics(part);
+                max_d = max_d.max(d);
+                nodes += n;
+            }
+            (1 + max_d, nodes)
+        }
+        ValueExpr::Attr { base, .. } | ValueExpr::AfterMethod(base) => {
+            let (d, n) = value_expr_metrics(base);
+            (1 + d, 1 + n)
+        }
+        ValueExpr::Call { receiver, args, .. } => {
+            let mut max_d = 0;
+            let mut nodes = 1;
+            if let Some(recv) = receiver {
+                let (d, n) = value_expr_metrics(recv);
+                max_d = max_d.max(d);
+                nodes += n;
+            }
+            for arg in args {
+                let (d, n) = value_expr_metrics(arg);
+                max_d = max_d.max(d);
+                nodes += n;
+            }
+            (1 + max_d, nodes)
+        }
+    }
+}
+
+fn within_expr_budget(expr: crate::syntax::ValueExpr) -> Option<crate::syntax::ValueExpr> {
+    let (depth, nodes) = value_expr_metrics(&expr);
+    if depth <= MAX_EXPR_DEPTH && nodes <= MAX_EXPR_NODES {
+        Some(expr)
+    } else {
+        None
+    }
+}
+
+fn value_origin_metrics(origin: &crate::syntax::ValueOrigin) -> (usize, usize) {
+    use crate::syntax::ValueOrigin;
+    match origin {
+        ValueOrigin::Unknown | ValueOrigin::Literal => (1, 1),
+        ValueOrigin::Aggregate(items) => {
+            let mut max_d = 0;
+            let mut nodes = 1;
+            for item in items {
+                let (d, n) = value_origin_metrics(item);
+                max_d = max_d.max(d);
+                nodes += n;
+            }
+            (1 + max_d, nodes)
+        }
+        ValueOrigin::TrueDiv(l, r) => {
+            let (ld, ln) = value_origin_metrics(l);
+            let (rd, rn) = value_origin_metrics(r);
+            (1 + ld.max(rd), 1 + ln + rn)
+        }
+        ValueOrigin::Attr { base, .. } | ValueOrigin::AfterMethod(base) => {
+            let (d, n) = value_origin_metrics(base);
+            (1 + d, 1 + n)
+        }
+        ValueOrigin::Call { receiver, .. } => {
+            if let Some(recv) = receiver {
+                let (d, n) = value_origin_metrics(recv);
+                (1 + d, 1 + n)
+            } else {
+                (1, 1)
+            }
+        }
+    }
+}
+
+fn within_origin_budget(origin: crate::syntax::ValueOrigin) -> crate::syntax::ValueOrigin {
+    let (depth, nodes) = value_origin_metrics(&origin);
+    if depth <= MAX_EXPR_DEPTH && nodes <= MAX_EXPR_NODES {
+        origin
+    } else {
+        crate::syntax::ValueOrigin::Unknown
     }
 }
 
@@ -396,16 +506,23 @@ fn argument_value(
                             match el {
                                 ast::InterpolatedStringElement::Literal(lit) => out.push_str(&lit.value),
                                 ast::InterpolatedStringElement::Interpolation(interp) => {
-                                    let v = argument_value(&interp.expression, assigned);
-                                    out.push_str(&v.text);
-                                    readable &= v.readable;
+                                    if interp.format_spec.is_some()
+                                        || !matches!(interp.conversion, ast::ConversionFlag::None)
+                                    {
+                                        out.push_str(MARKER);
+                                        readable = false;
+                                    } else {
+                                        let v = argument_value(&interp.expression, assigned);
+                                        out.push_str(&v.text);
+                                        readable &= v.readable;
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-            ArgumentValue { text: out, readable, indexed: None }
+            ArgumentValue { text: out, readable, indexed: None, mutable: false }
         }
         // `d + "/x.json"`. Only concatenation; any other operator is
         // arithmetic on something that is not a path.
@@ -416,6 +533,7 @@ fn argument_value(
                 text: format!("{}{}", l.text, r.text),
                 readable: l.readable && r.readable,
                 indexed: None,
+                mutable: false,
             }
         }
         ast::Expr::List(list) => {
@@ -431,7 +549,7 @@ fn argument_value(
             }
             if readable {
                 match serde_json::to_string(&elements) {
-                    Ok(json) => ArgumentValue::readable(json),
+                    Ok(json) => ArgumentValue::readable_mutable(json),
                     Err(_) => ArgumentValue::unread(MARKER),
                 }
             } else {
@@ -494,6 +612,8 @@ fn call_arguments(call: &ast::ExprCall) -> crate::syntax::CallArguments {
 #[derive(Debug, Default, Clone)]
 struct FlowEnv {
     values: HashMap<String, crate::syntax::ValueOrigin>,
+    exprs: HashMap<String, crate::syntax::ValueExpr>,
+    assigned: HashMap<String, ArgumentValue>,
     imported: HashMap<String, String>,
     callable_aliases: HashMap<String, CallableRef>,
     /// Symmetric may-alias edges between local names. Branch joins union
@@ -505,6 +625,22 @@ struct FlowEnv {
 struct CallableRef {
     head: String,
     receiver: Option<crate::syntax::ValueOrigin>,
+}
+
+/// Flow-sensitive argument values captured at one call site in execution order.
+#[derive(Default, Clone)]
+struct ArgValues {
+    receiver: Option<ArgumentValue>,
+    positional: Vec<ArgumentValue>,
+    keyword: HashMap<String, ArgumentValue>,
+}
+
+/// Flow-sensitive structural `ValueExpr` entries captured at one call site.
+#[derive(Default, Clone)]
+struct ArgExprs {
+    receiver: Option<crate::syntax::ValueExpr>,
+    positional: HashMap<usize, crate::syntax::ValueExpr>,
+    keyword: HashMap<String, crate::syntax::ValueExpr>,
 }
 
 #[derive(Default)]
@@ -520,7 +656,10 @@ struct Flow {
     /// than this pass duplicating that computation — one place decides what
     /// index an argument has.
     call_arg_callables: HashMap<CallKey, ArgCallables>,
+    call_arg_values: HashMap<CallKey, ArgValues>,
+    call_arg_exprs: HashMap<CallKey, ArgExprs>,
     call_results: HashMap<CallKey, crate::syntax::ValueOrigin>,
+    call_value_exprs: HashMap<CallKey, crate::syntax::ValueExpr>,
 }
 
 /// Argument callables observed on one call, indexed the way the AST
@@ -643,12 +782,14 @@ impl<'a> Visitor<'a> for ExecutionOrder {
 
 /// Names whose flow facts may change before an exception leaves a suite.
 ///
-/// `Binder` supplies ordinary bindings. This companion covers the two flow
-/// changes Binder deliberately does not collect: imports, and the named
-/// receiver invalidation performed after a method call.
+/// Split into hard mutations (imports, attribute/subscript writes, `AugAssign`,
+/// `Delete` — which erase all bindings on the alias component) and method-call
+/// receivers (which wrap origins/expressions in `AfterMethod` so `guards` can
+/// preserve immutable `Path` values while still invalidating mutable containers).
 #[derive(Default)]
 struct ExceptionalHazards {
-    names: std::collections::HashSet<String>,
+    hard_mutations: std::collections::HashSet<String>,
+    method_receivers: std::collections::HashSet<String>,
 }
 
 #[derive(Default)]
@@ -671,20 +812,20 @@ impl<'a> Visitor<'a> for ExceptionalHazards {
             ast::Stmt::Import(import) => {
                 for alias in &import.names {
                     let bound = alias.asname.as_ref().unwrap_or(&alias.name);
-                    self.names.insert(bound.to_string());
+                    self.hard_mutations.insert(bound.to_string());
                 }
             }
             ast::Stmt::ImportFrom(import) => {
                 for alias in &import.names {
                     let bound = alias.asname.as_ref().unwrap_or(&alias.name);
-                    self.names.insert(bound.to_string());
+                    self.hard_mutations.insert(bound.to_string());
                 }
             }
             ast::Stmt::Assign(assign) => {
                 for target in &assign.targets {
                     if matches!(target, ast::Expr::Attribute(_) | ast::Expr::Subscript(_)) {
                         if let Some(root) = mutation_root(target) {
-                            self.names.insert(root.to_string());
+                            self.hard_mutations.insert(root.to_string());
                         }
                     }
                 }
@@ -693,18 +834,18 @@ impl<'a> Visitor<'a> for ExceptionalHazards {
                 if matches!(assign.target.as_ref(), ast::Expr::Attribute(_) | ast::Expr::Subscript(_)) =>
             {
                 if let Some(root) = mutation_root(&assign.target) {
-                    self.names.insert(root.to_string());
+                    self.hard_mutations.insert(root.to_string());
                 }
             }
             ast::Stmt::AugAssign(assign) => {
                 if let Some(root) = mutation_root(&assign.target) {
-                    self.names.insert(root.to_string());
+                    self.hard_mutations.insert(root.to_string());
                 }
             }
             ast::Stmt::Delete(statement) => {
                 for target in &statement.targets {
                     if let Some(root) = mutation_root(target) {
-                        self.names.insert(root.to_string());
+                        self.hard_mutations.insert(root.to_string());
                     }
                 }
             }
@@ -717,7 +858,7 @@ impl<'a> Visitor<'a> for ExceptionalHazards {
         if let ast::Expr::Call(call) = expr {
             if let ast::Expr::Attribute(attribute) = call.func.as_ref() {
                 if let Some(root) = mutation_root(&attribute.value) {
-                    self.names.insert(root.to_string());
+                    self.method_receivers.insert(root.to_string());
                 }
             }
         }
@@ -759,15 +900,62 @@ impl Flow {
     fn clear_name(&mut self, name: &str) {
         self.detach_alias(name);
         self.env.values.remove(name);
+        self.env.exprs.remove(name);
+        self.env.assigned.remove(name);
         self.env.imported.remove(name);
         self.env.callable_aliases.remove(name);
     }
 
+    fn is_immutable_scalar_binding(&self, name: &str) -> bool {
+        matches!(
+            self.env.values.get(name),
+            Some(crate::syntax::ValueOrigin::Literal)
+        ) && self.env.assigned.get(name).is_some_and(|v| !v.mutable && v.readable)
+    }
+
     fn invalidate_alias_component(&mut self, name: &str) {
         for alias in self.alias_component(name) {
-            self.env.values.remove(&alias);
-            self.env.imported.remove(&alias);
+            if alias == name {
+                self.env.values.remove(&alias);
+                self.env.exprs.remove(&alias);
+                self.env.assigned.remove(&alias);
+                self.env.imported.remove(&alias);
+                self.env.callable_aliases.remove(&alias);
+            } else {
+                // Indirect mutation through an alias cannot rebind `alias` and
+                // cannot mutate an immutable object (`Path`, `str`, etc.).
+                // Demoting via `AfterMethod` keeps mutable objects (`dict`,
+                // `list`, `json.loads(...)`) fail-closed in `guards` while
+                // preserving provably immutable values.
+                if let Some(origin) = self.env.values.get_mut(&alias) {
+                    let wrapped = std::mem::take(origin).after_method();
+                    *origin = wrapped;
+                }
+                if let Some(expr) = self.env.exprs.remove(&alias) {
+                    self.env.exprs.insert(alias.clone(), expr.after_method());
+                }
+                self.env.imported.remove(&alias);
+                self.env.callable_aliases.remove(&alias);
+                if self.env.assigned.get(&alias).is_some_and(|v| v.mutable) {
+                    self.env.assigned.remove(&alias);
+                }
+            }
+        }
+    }
+
+    fn mark_after_method_component(&mut self, name: &str) {
+        for alias in self.alias_component(name) {
+            if let Some(origin) = self.env.values.get_mut(&alias) {
+                let wrapped = std::mem::take(origin).after_method();
+                *origin = wrapped;
+            }
+            if let Some(expr) = self.env.exprs.remove(&alias) {
+                self.env.exprs.insert(alias.clone(), expr.after_method());
+            }
             self.env.callable_aliases.remove(&alias);
+            if self.env.assigned.get(&alias).is_some_and(|v| v.mutable) {
+                self.env.assigned.remove(&alias);
+            }
         }
     }
 
@@ -791,6 +979,9 @@ impl Flow {
         referenced.visit_expr(value);
         let mut sources = std::collections::HashSet::new();
         for source in referenced.names {
+            if self.is_immutable_scalar_binding(&source) {
+                continue;
+            }
             if self.env.values.contains_key(&source) || self.env.aliases.contains_key(&source) {
                 sources.extend(self.alias_component(&source));
             }
@@ -883,15 +1074,25 @@ impl Flow {
 
     fn target_origin(&self, func: &ast::Expr) -> (TargetHead, Option<crate::syntax::ValueOrigin>, Option<String>) {
         if let ast::Expr::Name(name) = func {
-            if let Some(alias) = self.env.callable_aliases.get(name.id.as_str()) {
+            let id = name.id.as_str();
+            if self.poisoned.contains(id) && self.env.imported.contains_key(id) {
+                return (TargetHead::Rebound, None, None);
+            }
+            if let Some(alias) = self.env.callable_aliases.get(id) {
                 let receiver_name = alias.receiver.as_ref().map(|_| name.id.to_string());
                 return (TargetHead::Named(alias.head.clone()), alias.receiver.clone(), receiver_name);
             }
-            let resolved = self.env.imported.get(name.id.as_str()).cloned().unwrap_or_else(|| name.id.to_string());
+            if self.poisoned.contains(id) {
+                return (TargetHead::Rebound, None, None);
+            }
+            let resolved = self.env.imported.get(id).cloned().unwrap_or_else(|| name.id.to_string());
             return (TargetHead::Named(resolved), None, None);
         }
         if let Some(path) = dotted(func) {
-            if let Some((resolved, _)) = self.resolve_imported_dotted(&path) {
+            if let Some((resolved, root)) = self.resolve_imported_dotted(&path) {
+                if self.poisoned.contains(root) {
+                    return (TargetHead::Rebound, None, None);
+                }
                 return (TargetHead::Named(resolved), None, None);
             }
         }
@@ -900,6 +1101,93 @@ impl Flow {
             return (TargetHead::Named(format!(".{}", attribute.attr)), Some(self.origin(&attribute.value)), direct_name);
         }
         (TargetHead::Unnameable, None, None)
+    }
+
+    fn value_expr(&self, expr: &ast::Expr) -> Option<crate::syntax::ValueExpr> {
+        use crate::syntax::ValueExpr;
+        let built = match expr {
+            ast::Expr::StringLiteral(s) => ValueExpr::Str(s.value.to_str().to_string()),
+            ast::Expr::Name(name) => self.env.exprs.get(name.id.as_str()).cloned()?,
+            ast::Expr::Subscript(subscript) => {
+                let (Some(name), Some(index)) =
+                    (dotted(&subscript.value), static_nonnegative_index(&subscript.slice))
+                else {
+                    return None;
+                };
+                ValueExpr::Indexed(crate::syntax::IndexedValueRef { name, index })
+            }
+            ast::Expr::FString(f) => {
+                let mut parts = Vec::new();
+                for part in f.value.iter() {
+                    match part {
+                        ast::FStringPart::Literal(lit) => {
+                            if !lit.value.is_empty() {
+                                parts.push(ValueExpr::Str(lit.value.to_string()));
+                            }
+                        }
+                        ast::FStringPart::FString(fstring) => {
+                            for el in &fstring.elements {
+                                match el {
+                                    ast::InterpolatedStringElement::Literal(lit) => {
+                                        if !lit.value.is_empty() {
+                                            parts.push(ValueExpr::Str(lit.value.to_string()));
+                                        }
+                                    }
+                                    ast::InterpolatedStringElement::Interpolation(interp) => {
+                                        if interp.format_spec.is_some()
+                                            || !matches!(interp.conversion, ast::ConversionFlag::None)
+                                        {
+                                            return None;
+                                        }
+                                        parts.push(self.value_expr(&interp.expression)?);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ValueExpr::FString(parts)
+            }
+            ast::Expr::BinOp(bin) if matches!(bin.op, ast::Operator::Add) => {
+                let left = self.value_expr(&bin.left)?;
+                let right = self.value_expr(&bin.right)?;
+                ValueExpr::StrAdd(Box::new(left), Box::new(right))
+            }
+            ast::Expr::BinOp(bin) if matches!(bin.op, ast::Operator::Div) => {
+                let left = self.value_expr(&bin.left)?;
+                let right = self.value_expr(&bin.right)?;
+                ValueExpr::TrueDiv(Box::new(left), Box::new(right))
+            }
+            ast::Expr::Attribute(attr) => {
+                let base = self.value_expr(&attr.value)?;
+                ValueExpr::Attr { base: Box::new(base), attr: attr.attr.to_string() }
+            }
+            ast::Expr::Named(named) => self.value_expr(&named.value)?,
+            ast::Expr::Call(call) => self.call_value_exprs.get(&call_key(call)).cloned()?,
+            _ => return None,
+        };
+        within_expr_budget(built)
+    }
+
+    fn receiver_arg_value(&self, e: &ast::Expr) -> Option<ArgumentValue> {
+        let direct = argument_value(e, &self.env.assigned);
+        if direct.readable || matches!(e, ast::Expr::Name(_)) {
+            return Some(direct);
+        }
+        match e {
+            ast::Expr::Call(c)
+                if c.arguments.args.len() == 1
+                    && c.arguments.keywords.is_empty()
+                    && !matches!(c.arguments.args[0], ast::Expr::Starred(_))
+                    && self.call_value_exprs.contains_key(&call_key(c)) =>
+            {
+                match self.target_origin(&c.func) {
+                    (TargetHead::Named(_), None, _) => Some(argument_value(&c.arguments.args[0], &self.env.assigned)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     fn origin(&self, expr: &ast::Expr) -> crate::syntax::ValueOrigin {
@@ -914,30 +1202,54 @@ impl Flow {
             | ast::Expr::FString(_) => ValueOrigin::Literal,
             ast::Expr::Name(name) => self.env.values.get(name.id.as_str()).cloned().unwrap_or(ValueOrigin::Unknown),
             ast::Expr::List(list) if list.elts.is_empty() => ValueOrigin::Literal,
-            ast::Expr::List(list) => ValueOrigin::Aggregate(list.elts.iter().map(|item| self.origin(item)).collect()),
+            ast::Expr::List(list) => within_origin_budget(ValueOrigin::Aggregate(
+                list.elts.iter().map(|item| self.origin(item)).collect(),
+            )),
             ast::Expr::Tuple(tuple) if tuple.elts.is_empty() => ValueOrigin::Literal,
-            ast::Expr::Tuple(tuple) => {
-                ValueOrigin::Aggregate(tuple.elts.iter().map(|item| self.origin(item)).collect())
-            }
+            ast::Expr::Tuple(tuple) => within_origin_budget(ValueOrigin::Aggregate(
+                tuple.elts.iter().map(|item| self.origin(item)).collect(),
+            )),
             ast::Expr::Set(set) if set.elts.is_empty() => ValueOrigin::Literal,
-            ast::Expr::Set(set) => ValueOrigin::Aggregate(set.elts.iter().map(|item| self.origin(item)).collect()),
+            ast::Expr::Set(set) => within_origin_budget(ValueOrigin::Aggregate(
+                set.elts.iter().map(|item| self.origin(item)).collect(),
+            )),
             ast::Expr::Dict(dict) if dict.items.is_empty() => ValueOrigin::Literal,
-            ast::Expr::Dict(dict) => ValueOrigin::Aggregate(
+            ast::Expr::Dict(dict) => within_origin_budget(ValueOrigin::Aggregate(
                 dict.items
                     .iter()
                     .flat_map(|item| item.key.iter().chain(std::iter::once(&item.value)))
                     .map(|item| self.origin(item))
                     .collect(),
-            ),
+            )),
             ast::Expr::Subscript(subscript) => self.origin(&subscript.value),
             ast::Expr::Named(named) => self.origin(&named.value),
+            ast::Expr::Attribute(attr) => {
+                let base = self.origin(&attr.value);
+                if base == ValueOrigin::Unknown {
+                    ValueOrigin::Unknown
+                } else {
+                    within_origin_budget(ValueOrigin::Attr {
+                        base: Box::new(base),
+                        attr: attr.attr.to_string(),
+                    })
+                }
+            }
+            ast::Expr::BinOp(bin) if matches!(bin.op, ast::Operator::Div) => {
+                let left = self.origin(&bin.left);
+                let right = self.origin(&bin.right);
+                if left == ValueOrigin::Unknown || right == ValueOrigin::Unknown {
+                    ValueOrigin::Unknown
+                } else {
+                    within_origin_budget(ValueOrigin::TrueDiv(Box::new(left), Box::new(right)))
+                }
+            }
             ast::Expr::BinOp(bin) => {
                 let left = self.origin(&bin.left);
                 let right = self.origin(&bin.right);
                 if left == ValueOrigin::Unknown || right == ValueOrigin::Unknown {
                     ValueOrigin::Unknown
                 } else {
-                    ValueOrigin::Aggregate(vec![left, right])
+                    within_origin_budget(ValueOrigin::Aggregate(vec![left, right]))
                 }
             }
             ast::Expr::Call(call) => self.call_results.get(&call_key(call)).cloned().unwrap_or_else(|| {
@@ -952,6 +1264,88 @@ impl Flow {
                 }
             }),
             _ => ValueOrigin::Unknown,
+        }
+    }
+
+    fn bind_name_value_and_assigned(
+        &mut self,
+        name: &str,
+        expr: Option<crate::syntax::ValueExpr>,
+        val: ArgumentValue,
+    ) {
+        match expr {
+            Some(e) => {
+                self.env.exprs.insert(name.to_string(), e);
+            }
+            None => {
+                self.env.exprs.remove(name);
+            }
+        }
+        if (val.readable && !val.text.contains('$')) || val.indexed.is_some() {
+            self.env.assigned.insert(name.to_string(), val);
+        } else {
+            self.env.assigned.remove(name);
+        }
+    }
+
+    fn clear_target_values_and_assigned(&mut self, target: &ast::Expr) {
+        let mut names = std::collections::HashSet::new();
+        binding_names(target, &mut names);
+        for name in names {
+            self.env.exprs.remove(&name);
+            self.env.assigned.remove(&name);
+        }
+    }
+
+    fn bind_values_and_assigned(
+        &mut self,
+        target: &ast::Expr,
+        rhs_expr: Option<crate::syntax::ValueExpr>,
+        rhs_val: ArgumentValue,
+        rhs_ast: &ast::Expr,
+    ) {
+        match target {
+            ast::Expr::Name(name) => {
+                self.bind_name_value_and_assigned(name.id.as_str(), rhs_expr, rhs_val);
+            }
+            ast::Expr::Tuple(tuple) => {
+                self.bind_sequence_values(&tuple.elts, rhs_ast);
+            }
+            ast::Expr::List(list) => {
+                self.bind_sequence_values(&list.elts, rhs_ast);
+            }
+            ast::Expr::Attribute(_) | ast::Expr::Subscript(_) => {
+                self.invalidate_mutation(target);
+            }
+            _ => {
+                self.clear_target_values_and_assigned(target);
+            }
+        }
+    }
+
+    fn bind_sequence_values(&mut self, targets: &[ast::Expr], rhs_ast: &ast::Expr) {
+        let rhs_elts: Option<&[ast::Expr]> = match rhs_ast {
+            ast::Expr::Tuple(t) => Some(&t.elts),
+            ast::Expr::List(l) => Some(&l.elts),
+            _ => None,
+        };
+        let exact = rhs_elts.filter(|elts| {
+            elts.len() == targets.len()
+                && !targets.iter().any(|t| matches!(t, ast::Expr::Starred(_)))
+                && !elts.iter().any(|e| matches!(e, ast::Expr::Starred(_)))
+        });
+        let Some(elts) = exact else {
+            for t in targets {
+                self.clear_target_values_and_assigned(t);
+            }
+            return;
+        };
+        let evaluated: Vec<_> = elts
+            .iter()
+            .map(|e| (self.value_expr(e), argument_value(e, &self.env.assigned), e))
+            .collect();
+        for (target, (expr, val, ast_elt)) in targets.iter().zip(evaluated) {
+            self.bind_values_and_assigned(target, expr, val, ast_elt);
         }
     }
 
@@ -1067,8 +1461,11 @@ impl Flow {
             hazards.visit_stmt(statement);
         }
         let mut conservative = Flow { env: start.clone(), poisoned: self.poisoned.clone(), ..Flow::default() };
-        for name in &hazards.names {
+        for name in &hazards.hard_mutations {
             conservative.invalidate_alias_component(name);
+        }
+        for name in &hazards.method_receivers {
+            conservative.mark_after_method_component(name);
         }
         for name in &bindings.bound {
             conservative.clear_name(name);
@@ -1103,12 +1500,19 @@ impl Flow {
             bindings.visit_expr(output);
             hazards.visit_expr(output);
         }
-        self.remove_names(bindings.bound.iter().chain(&hazards.names));
+        for name in &hazards.hard_mutations {
+            self.invalidate_alias_component(name);
+        }
+        for name in &hazards.method_receivers {
+            self.mark_after_method_component(name);
+        }
+        self.remove_names(&bindings.bound);
         for generator in generators {
             self.visit_expr(&generator.iter);
             let origin = self.iteration_origin(&generator.iter);
             let aliases = self.assignment_aliases(std::slice::from_ref(&generator.target), &generator.iter);
             self.bind_origin(&generator.target, origin);
+            self.clear_target_values_and_assigned(&generator.target);
             self.link_aliases(&aliases);
             for condition in &generator.ifs {
                 self.visit_expr(condition);
@@ -1118,10 +1522,17 @@ impl Flow {
             self.visit_expr(output);
         }
         self.env = outer;
-        self.remove_names(bindings.bound.iter().chain(&hazards.names));
+        for name in &hazards.hard_mutations {
+            self.invalidate_alias_component(name);
+        }
+        for name in &hazards.method_receivers {
+            self.mark_after_method_component(name);
+        }
+        self.remove_names(&bindings.bound);
     }
 
     fn merge_branches(branches: &[FlowEnv]) -> FlowEnv {
+        use crate::syntax::{ValueExpr, ValueOrigin};
         fn common<T: Clone + PartialEq>(
             branches: &[FlowEnv],
             get: impl Fn(&FlowEnv) -> &HashMap<String, T>,
@@ -1135,8 +1546,70 @@ impl Flow {
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect()
         }
+        fn strip_origin(o: &ValueOrigin) -> (&ValueOrigin, bool) {
+            match o {
+                ValueOrigin::AfterMethod(inner) => (inner.as_ref(), true),
+                other => (other, false),
+            }
+        }
+        fn strip_expr(e: &ValueExpr) -> (&ValueExpr, bool) {
+            match e {
+                ValueExpr::AfterMethod(inner) => (inner.as_ref(), true),
+                other => (other, false),
+            }
+        }
+        let values = match branches.first() {
+            None => HashMap::new(),
+            Some(first) => first
+                .values
+                .iter()
+                .filter_map(|(name, val)| {
+                    let (base, mut saw_after) = strip_origin(val);
+                    for branch in branches.iter().skip(1) {
+                        let other = branch.values.get(name)?;
+                        let (other_base, other_after) = strip_origin(other);
+                        if other_base != base {
+                            return None;
+                        }
+                        saw_after |= other_after;
+                    }
+                    let joined = if saw_after {
+                        base.clone().after_method()
+                    } else {
+                        base.clone()
+                    };
+                    Some((name.clone(), joined))
+                })
+                .collect(),
+        };
+        let exprs = match branches.first() {
+            None => HashMap::new(),
+            Some(first) => first
+                .exprs
+                .iter()
+                .filter_map(|(name, expr)| {
+                    let (base, mut saw_after) = strip_expr(expr);
+                    for branch in branches.iter().skip(1) {
+                        let other = branch.exprs.get(name)?;
+                        let (other_base, other_after) = strip_expr(other);
+                        if other_base != base {
+                            return None;
+                        }
+                        saw_after |= other_after;
+                    }
+                    let joined = if saw_after {
+                        base.clone().after_method()
+                    } else {
+                        base.clone()
+                    };
+                    Some((name.clone(), joined))
+                })
+                .collect(),
+        };
         FlowEnv {
-            values: common(branches, |branch| &branch.values),
+            values,
+            exprs,
+            assigned: common(branches, |branch| &branch.assigned),
             imported: common(branches, |branch| &branch.imported),
             callable_aliases: common(branches, |branch| &branch.callable_aliases),
             aliases: {
@@ -1158,9 +1631,12 @@ impl<'a> Visitor<'a> for Flow {
             ast::Stmt::Assign(assign) => {
                 self.visit_expr(&assign.value);
                 let origin = self.origin(&assign.value);
+                let rhs_expr = self.value_expr(&assign.value);
+                let rhs_val = argument_value(&assign.value, &self.env.assigned);
                 let aliases = self.assignment_aliases(&assign.targets, &assign.value);
                 for target in &assign.targets {
                     self.bind_origin(target, origin.clone());
+                    self.bind_values_and_assigned(target, rhs_expr.clone(), rhs_val.clone(), &assign.value);
                     self.bind_callable(target, &assign.value);
                 }
                 self.link_aliases(&aliases);
@@ -1169,12 +1645,16 @@ impl<'a> Visitor<'a> for Flow {
                 if let Some(value) = &assign.value {
                     self.visit_expr(value);
                     let origin = self.origin(value);
+                    let rhs_expr = self.value_expr(value);
+                    let rhs_val = argument_value(value, &self.env.assigned);
                     let aliases = self.assignment_aliases(std::slice::from_ref(assign.target.as_ref()), value);
                     self.bind_origin(&assign.target, origin);
+                    self.bind_values_and_assigned(&assign.target, rhs_expr, rhs_val, value);
                     self.bind_callable(&assign.target, value);
                     self.link_aliases(&aliases);
                 } else {
                     self.bind_origin(&assign.target, crate::syntax::ValueOrigin::Unknown);
+                    self.clear_target_values_and_assigned(&assign.target);
                 }
             }
             ast::Stmt::AugAssign(assign) => {
@@ -1182,6 +1662,7 @@ impl<'a> Visitor<'a> for Flow {
                 self.visit_expr(&assign.value);
                 self.invalidate_mutation(&assign.target);
                 self.bind_origin(&assign.target, crate::syntax::ValueOrigin::Unknown);
+                self.clear_target_values_and_assigned(&assign.target);
                 if let ast::Expr::Name(name) = assign.target.as_ref() {
                     self.env.callable_aliases.remove(name.id.as_str());
                 }
@@ -1219,6 +1700,7 @@ impl<'a> Visitor<'a> for Flow {
                     self.assignment_aliases(std::slice::from_ref(statement.target.as_ref()), &statement.iter);
                 self.env = self.prefix_stable_entry(&start, &statement.body);
                 self.bind_origin(&statement.target, item_origin);
+                self.clear_target_values_and_assigned(&statement.target);
                 self.link_aliases(&aliases);
                 self.analyze_suite(&statement.body);
                 let body = self.env.clone();
@@ -1322,13 +1804,18 @@ impl<'a> Visitor<'a> for Flow {
                         let aliases =
                             self.assignment_aliases(std::slice::from_ref(target.as_ref()), &item.context_expr);
                         self.bind_origin(target, origin);
+                        self.clear_target_values_and_assigned(target);
                         self.link_aliases(&aliases);
-                        if let ast::Expr::Name(name) = target.as_ref() {
-                            bound.push(name.id.to_string());
-                        }
+                        let mut names = std::collections::HashSet::new();
+                        binding_names(target, &mut names);
+                        bound.extend(names);
                     }
                 }
+                let start = self.env.clone();
+                let conservative = self.prefix_stable_entry(&start, &statement.body);
                 self.analyze_suite(&statement.body);
+                let after_body = self.env.clone();
+                self.env = Self::merge_branches(&[conservative, after_body]);
                 for name in bound {
                     self.clear_name(&name);
                 }
@@ -1354,32 +1841,153 @@ impl<'a> Visitor<'a> for Flow {
     fn visit_expr(&mut self, expr: &'a ast::Expr) {
         if let ast::Expr::Call(call) = expr {
             let key = call_key(call);
+            // Python evaluates the callable expression (including any method
+            // receiver) BEFORE evaluating its arguments.
+            self.visit_expr(&call.func);
             let (head, mut receiver, direct_receiver) = self.target_origin(&call.func);
             let alias = match call.func.as_ref() {
                 ast::Expr::Name(name) => self.env.callable_aliases.get(name.id.as_str()).cloned(),
                 _ => None,
             };
-            visitor::walk_expr(self, expr);
-            // Python resolves the callable before its arguments, so keep the
-            // original head. Arguments run before invocation, though, and an
-            // inner call may mutate the named receiver whose method object was
-            // just obtained. Refresh that receiver fact after walking them.
-            if direct_receiver.is_some() {
-                match call.func.as_ref() {
-                    ast::Expr::Attribute(attribute) => {
-                        receiver = Some(self.origin(&attribute.value));
-                    }
-                    ast::Expr::Name(name) if alias.as_ref().is_some_and(|callable| callable.receiver.is_some()) => {
-                        receiver = Some(
-                            self.env
-                                .callable_aliases
-                                .get(name.id.as_str())
-                                .and_then(|callable| callable.receiver.clone())
-                                .unwrap_or(crate::syntax::ValueOrigin::Unknown),
-                        );
-                    }
-                    _ => {}
+            let is_direct_method = matches!(call.func.as_ref(), ast::Expr::Attribute(_))
+                && receiver.is_some()
+                && alias.is_none();
+            let mut receiver_val = if is_direct_method {
+                if let ast::Expr::Attribute(attribute) = call.func.as_ref() {
+                    Some(
+                        self.receiver_arg_value(&attribute.value)
+                            .unwrap_or_else(|| ArgumentValue::unread(MARKER)),
+                    )
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            let mut receiver_expr = if is_direct_method {
+                if let ast::Expr::Attribute(attribute) = call.func.as_ref() {
+                    self.value_expr(&attribute.value)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let receiver_is_plain_literal = matches!(
+                call.func.as_ref(),
+                ast::Expr::Attribute(attribute)
+                    if matches!(
+                        attribute.value.as_ref(),
+                        ast::Expr::StringLiteral(_)
+                            | ast::Expr::NumberLiteral(_)
+                            | ast::Expr::BooleanLiteral(_)
+                            | ast::Expr::NoneLiteral(_)
+                    )
+            );
+            let direct_receiver_component = direct_receiver.as_deref().map(|r| self.alias_component(r));
+
+            // Inspect arguments for rebinding/mutation/method hazards against
+            // the snapshotted receiver before and while evaluating args left-to-right.
+            let mut arg_bindings = Binder::default();
+            let mut arg_hazards = ExceptionalHazards::default();
+            let mut found = ArgCallables::default();
+            let mut arg_values = ArgValues::default();
+            let mut arg_exprs = ArgExprs::default();
+            let mut call_pos_exprs: Option<Vec<crate::syntax::ValueExpr>> =
+                if call.arguments.keywords.is_empty()
+                    && !call.arguments.args.iter().any(|a| matches!(a, ast::Expr::Starred(_)))
+                {
+                    Some(Vec::with_capacity(call.arguments.args.len()))
+                } else {
+                    None
+                };
+
+            for (i, a) in call.arguments.args.iter().enumerate() {
+                arg_bindings.visit_expr(a);
+                arg_hazards.visit_expr(a);
+                self.visit_expr(a);
+                let val = argument_value(a, &self.env.assigned);
+                arg_values.positional.push(val);
+                let expr_opt = self.value_expr(a);
+                let is_plain_literal = matches!(
+                    a,
+                    ast::Expr::StringLiteral(_)
+                        | ast::Expr::NumberLiteral(_)
+                        | ast::Expr::BooleanLiteral(_)
+                        | ast::Expr::NoneLiteral(_)
+                );
+                if !is_plain_literal {
+                    if let Some(e) = expr_opt.clone() {
+                        arg_exprs.positional.insert(i, e);
+                    }
+                }
+                if let Some(vec) = call_pos_exprs.as_mut() {
+                    if let Some(e) = expr_opt {
+                        vec.push(e);
+                    } else {
+                        call_pos_exprs = None;
+                    }
+                }
+                if let Some(c) = self.argument_callable(a) {
+                    found.positional.insert(i, c);
+                }
+            }
+            for k in call.arguments.keywords.iter() {
+                arg_bindings.visit_expr(&k.value);
+                arg_hazards.visit_expr(&k.value);
+                self.visit_expr(&k.value);
+                if let Some(name) = &k.arg {
+                    let val = argument_value(&k.value, &self.env.assigned);
+                    arg_values.keyword.insert(name.to_string(), val);
+                    let is_plain_literal = matches!(
+                        k.value,
+                        ast::Expr::StringLiteral(_)
+                            | ast::Expr::NumberLiteral(_)
+                            | ast::Expr::BooleanLiteral(_)
+                            | ast::Expr::NoneLiteral(_)
+                    );
+                    if !is_plain_literal {
+                        if let Some(e) = self.value_expr(&k.value) {
+                            arg_exprs.keyword.insert(name.to_string(), e);
+                        }
+                    }
+                    if let Some(c) = self.argument_callable(&k.value) {
+                        found.keyword.insert(name.to_string(), c);
+                    }
+                }
+            }
+
+            // Arguments run before invocation: if an argument rebound or
+            // hard-mutated the snapshotted receiver (e.g. walrus swap
+            // `p.write_text((p := Path('/tmp/safe')).read_text())`), fail the
+            // receiver closed. If an argument called a method on the receiver,
+            // wrap the receiver in `AfterMethod` so mutable containers stay
+            // invalidated while immutable paths survive.
+            if let Some(component) = direct_receiver_component.as_ref() {
+                let rebound_or_hard_mutated = component
+                    .iter()
+                    .any(|n| arg_bindings.bound.contains(n) || arg_hazards.hard_mutations.contains(n));
+                let method_called = component
+                    .iter()
+                    .any(|n| arg_hazards.method_receivers.contains(n));
+                if rebound_or_hard_mutated {
+                    receiver = Some(crate::syntax::ValueOrigin::Unknown);
+                    receiver_expr = None;
+                    if receiver_val.is_some() {
+                        receiver_val = Some(ArgumentValue::unread(MARKER));
+                    }
+                } else if method_called {
+                    receiver = receiver.map(crate::syntax::ValueOrigin::after_method);
+                    receiver_expr = receiver_expr.map(crate::syntax::ValueExpr::after_method);
+                    if receiver_val.as_ref().is_some_and(|v| v.mutable) {
+                        receiver_val = Some(ArgumentValue::unread(MARKER));
+                    }
+                }
+            }
+
+            arg_values.receiver = receiver_val;
+            if !receiver_is_plain_literal {
+                arg_exprs.receiver = receiver_expr.clone();
             }
             if let Some(receiver) = receiver.clone() {
                 self.receiver_origins.insert(key, receiver);
@@ -1387,19 +1995,32 @@ impl<'a> Visitor<'a> for Flow {
             if let Some(alias) = alias {
                 self.call_heads.insert(key, alias);
             }
-            let mut found = ArgCallables::default();
-            for (i, a) in call.arguments.args.iter().enumerate() {
-                if let Some(c) = self.argument_callable(a) {
-                    found.positional.insert(i, c);
-                }
-            }
-            for k in call.arguments.keywords.iter() {
-                if let (Some(name), Some(c)) = (&k.arg, self.argument_callable(&k.value)) {
-                    found.keyword.insert(name.to_string(), c);
-                }
-            }
             if !found.positional.is_empty() || !found.keyword.is_empty() {
-                self.call_arg_callables.insert(call_key(call), found);
+                self.call_arg_callables.insert(key, found);
+            }
+            self.call_arg_values.insert(key, arg_values);
+            if arg_exprs.receiver.is_some()
+                || !arg_exprs.positional.is_empty()
+                || !arg_exprs.keyword.is_empty()
+            {
+                self.call_arg_exprs.insert(key, arg_exprs);
+            }
+            if let (TargetHead::Named(h), Some(args)) = (&head, call_pos_exprs) {
+                let recv_for_call = if receiver.is_some() {
+                    receiver_expr.map(Box::new)
+                } else {
+                    None
+                };
+                if receiver.is_none() || recv_for_call.is_some() {
+                    let expr_node = crate::syntax::ValueExpr::Call {
+                        head: format!("{PREFIX}{h}"),
+                        receiver: recv_for_call,
+                        args,
+                    };
+                    if let Some(bounded) = within_expr_budget(expr_node) {
+                        self.call_value_exprs.insert(key, bounded);
+                    }
+                }
             }
             let result = match head {
                 TargetHead::Unnameable | TargetHead::Rebound => crate::syntax::ValueOrigin::Unknown,
@@ -1411,17 +2032,58 @@ impl<'a> Visitor<'a> for Flow {
             };
             self.call_results.insert(key, result);
             if let Some(name) = direct_receiver {
-                self.invalidate_alias_component(&name);
+                self.mark_after_method_component(&name);
             }
             return;
         }
         if let ast::Expr::Named(named) = expr {
             self.visit_expr(&named.value);
             let origin = self.origin(&named.value);
+            let rhs_expr = self.value_expr(&named.value);
+            let rhs_val = argument_value(&named.value, &self.env.assigned);
             let aliases = self.assignment_aliases(std::slice::from_ref(named.target.as_ref()), &named.value);
             self.bind_origin(&named.target, origin);
+            self.bind_values_and_assigned(&named.target, rhs_expr, rhs_val, &named.value);
             self.bind_callable(&named.target, &named.value);
             self.link_aliases(&aliases);
+            return;
+        }
+        if let ast::Expr::If(if_expr) = expr {
+            self.visit_expr(&if_expr.test);
+            let start = self.env.clone();
+            self.visit_expr(&if_expr.body);
+            let body_env = self.env.clone();
+            self.env = start;
+            self.visit_expr(&if_expr.orelse);
+            let orelse_env = self.env.clone();
+            self.env = Self::merge_branches(&[body_env, orelse_env]);
+            return;
+        }
+        if let ast::Expr::BoolOp(bool_op) = expr {
+            for (i, val) in bool_op.values.iter().enumerate() {
+                if i == 0 {
+                    self.visit_expr(val);
+                } else {
+                    let prev = self.env.clone();
+                    self.visit_expr(val);
+                    let next = self.env.clone();
+                    self.env = Self::merge_branches(&[prev, next]);
+                }
+            }
+            return;
+        }
+        if let ast::Expr::Compare(cmp) = expr {
+            self.visit_expr(&cmp.left);
+            for (i, comp) in cmp.comparators.iter().enumerate() {
+                if i == 0 {
+                    self.visit_expr(comp);
+                } else {
+                    let prev = self.env.clone();
+                    self.visit_expr(comp);
+                    let next = self.env.clone();
+                    self.env = Self::merge_branches(&[prev, next]);
+                }
+            }
             return;
         }
         if let ast::Expr::Lambda(lambda) = expr {
@@ -1467,10 +2129,6 @@ impl<'a> Visitor<'a> for Flow {
 #[derive(Default)]
 struct Walk {
     out: Scan,
-    /// Names bound to a literal string in this same snippet, and import
-    /// aliases. Both answer the same question — what does this name refer
-    /// to — so they share one map.
-    assigned: HashMap<String, ArgumentValue>,
     /// `from shutil import rmtree` makes the bare name `rmtree` mean
     /// `shutil.rmtree`. Without this, an entry written against the dotted
     /// name silently fails to match the imported spelling, which is the
@@ -1491,6 +2149,10 @@ struct Walk {
     /// `call_heads`. `Walk::call` maps these into its own argument index
     /// space — the position `args.len()` is at when each is pushed.
     call_arg_callables: HashMap<CallKey, ArgCallables>,
+    /// Flow-sensitive argument values computed by `Flow`, keyed by call range.
+    call_arg_values: HashMap<CallKey, ArgValues>,
+    /// Flow-sensitive structural `ValueExpr` entries computed by `Flow`.
+    call_arg_exprs: HashMap<CallKey, ArgExprs>,
     /// Syntax-only execution order, computed independently and keyed by the
     /// call's stable source range. Missing means unordered, never sequential.
     call_orders: HashMap<CallKey, Order>,
@@ -1552,49 +2214,9 @@ impl Walk {
         // receiver comes from the same `Attribute` node the method name did,
         // so testing the shape a second time would only re-derive it.
         if let ast::Expr::Attribute(a) = func {
-            let recv = self.receiver_path(&a.value).unwrap_or_else(|| ArgumentValue::unread(MARKER));
-            return (TargetHead::Named(format!(".{}", a.attr)), Some(recv));
+            return (TargetHead::Named(format!(".{}", a.attr)), Some(ArgumentValue::unread(MARKER)));
         }
         (TargetHead::Unnameable, None)
-    }
-
-    /// The text a call's receiver stands for, when it can be read.
-    ///
-    /// `Path("C:/x").unlink()` holds the path inside a one-argument call.
-    /// This makes no claim about WHICH constructor it is — only that a call
-    /// taking a single resolvable string, used as a receiver, carries that
-    /// string forward, and ONLY when the inner call's own callee is itself
-    /// module-shaped (a bare or dotted name — `Path(...)`,
-    /// `pathlib.Path(...)`). A one-argument call whose callee is a method
-    /// in a chain (`x.joinpath("notes.txt")`, `x.with_suffix(".bak")`)
-    /// looks identical in shape but its argument is a fragment the method
-    /// transforms the receiver WITH, not the receiver itself — reporting it
-    /// as the receiver is a confidently wrong value in the position the
-    /// guards read as a path. `target` already draws exactly that line: a
-    /// method-shaped callee always comes back with its receiver slot
-    /// filled, so checking for an EMPTY slot here reuses that test rather
-    /// than inventing a second one.
-    ///
-    /// A plain name or literal receiver resolves directly through
-    /// `literal`, which also supplies the `$name` marker for a name vouch
-    /// cannot resolve — so this returns `None` only for receiver shapes
-    /// neither path covers (a multi-argument call, a chained method call, a
-    /// subscript, …), and the caller falls back to the generic marker for
-    /// those.
-    fn receiver_path(&self, e: &ast::Expr) -> Option<ArgumentValue> {
-        let direct = argument_value(e, &self.assigned);
-        if direct.readable || matches!(e, ast::Expr::Name(_)) {
-            return Some(direct);
-        }
-        match e {
-            ast::Expr::Call(c) if c.arguments.args.len() == 1 && c.arguments.keywords.is_empty() => {
-                match self.target(&c.func) {
-                    (TargetHead::Named(_), None) => Some(argument_value(&c.arguments.args[0], &self.assigned)),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
     }
 
     fn is_rebound_import(&self, expr: &ast::Expr) -> bool {
@@ -1637,27 +2259,40 @@ impl Walk {
         let mut unread_args = std::collections::HashSet::new();
         let mut keyword_args = std::collections::HashSet::new();
         let mut indexed_values = std::collections::HashMap::new();
-        let found = self.call_arg_callables.get(&call_key(node)).cloned().unwrap_or_default();
+        let key = call_key(node);
+        let found = self.call_arg_callables.get(&key).cloned().unwrap_or_default();
+        let flow_values = self.call_arg_values.get(&key);
+        let flow_exprs = self.call_arg_exprs.get(&key);
         let mut callable_args = std::collections::HashMap::new();
+        let mut arg_exprs = std::collections::HashMap::new();
         if let Some(r) = receiver {
+            let r = flow_values.and_then(|v| v.receiver.clone()).unwrap_or(r);
             if !r.readable {
                 unread_args.insert(args.len());
             }
             if let Some(reference) = r.indexed {
                 indexed_values.insert(args.len(), reference);
             }
+            if let Some(expr) = flow_exprs.and_then(|e| e.receiver.clone()) {
+                arg_exprs.insert(args.len(), expr);
+            }
             args.push(r.text);
         }
-        for (i, a) in node.arguments.args.iter().enumerate() {
+        for (i, _a) in node.arguments.args.iter().enumerate() {
             // An argument vouch cannot resolve still has to OCCUPY its
             // position, or `os.rename(compute(), "C:/x")` shifts and the
             // destination is read as the source.
-            let value = argument_value(a, &self.assigned);
+            let value = flow_values
+                .and_then(|v| v.positional.get(i).cloned())
+                .unwrap_or_else(|| ArgumentValue::unread(MARKER));
             if !value.readable {
                 unread_args.insert(args.len());
             }
             if let Some(reference) = value.indexed {
                 indexed_values.insert(args.len(), reference);
+            }
+            if let Some(expr) = flow_exprs.and_then(|e| e.positional.get(&i).cloned()) {
+                arg_exprs.insert(args.len(), expr);
             }
             if let Some(c) = found.positional.get(&i) {
                 callable_args.insert(args.len(), c.clone());
@@ -1669,12 +2304,17 @@ impl Walk {
         for k in node.arguments.keywords.iter() {
             match &k.arg {
                 Some(name) => {
-                    let value = argument_value(&k.value, &self.assigned);
+                    let value = flow_values
+                        .and_then(|v| v.keyword.get(name.as_str()).cloned())
+                        .unwrap_or_else(|| ArgumentValue::unread(MARKER));
                     if !value.readable {
                         unread_args.insert(args.len());
                     }
                     if let Some(reference) = value.indexed {
                         indexed_values.insert(args.len(), reference);
+                    }
+                    if let Some(expr) = flow_exprs.and_then(|e| e.keyword.get(name.as_str()).cloned()) {
+                        arg_exprs.insert(args.len(), expr);
                     }
                     keyword_args.insert(args.len());
                     if let Some(c) = found.keyword.get(name.as_str()) {
@@ -1698,7 +2338,7 @@ impl Walk {
         }
         let order = self
             .call_orders
-            .get(&call_key(node))
+            .get(&key)
             .cloned()
             .unwrap_or(Order::Unordered);
         // The input source is not POPULATED for python, and the reason is
@@ -1725,8 +2365,9 @@ impl Walk {
             cmd.unread_args = unread_args;
             cmd.keyword_args = keyword_args;
             cmd.callable_args = callable_args;
+            cmd.arg_exprs = arg_exprs;
             cmd.receiver_origin =
-                self.receiver_origins.get(&call_key(node)).cloned().unwrap_or(crate::syntax::ValueOrigin::Unknown);
+                self.receiver_origins.get(&key).cloned().unwrap_or(crate::syntax::ValueOrigin::Unknown);
         }
         if let Some(references) = self.out.indexed_values.last_mut() {
             *references = indexed_values;
@@ -1740,14 +2381,11 @@ impl Walk {
         pos: usize,
         kw_name: &str,
     ) -> Option<ArgumentValue> {
-        if let Some(arg) = node.arguments.args.get(pos) {
-            return Some(argument_value(arg, &self.assigned));
+        let values = self.call_arg_values.get(&call_key(node))?;
+        if let Some(arg) = values.positional.get(pos) {
+            return Some(arg.clone());
         }
-        node.arguments
-            .keywords
-            .iter()
-            .find(|k| k.arg.as_deref() == Some(kw_name))
-            .map(|k| argument_value(&k.value, &self.assigned))
+        values.keyword.get(kw_name).cloned()
     }
 
     fn check_dynamic_import_call(&mut self, head: &str, node: &ast::ExprCall) {
@@ -1871,22 +2509,6 @@ impl<'a> Visitor<'a> for Walk {
                 visitor::walk_stmt(self, stmt);
                 self.scope_depth -= 1;
                 return;
-            }
-            // `p = "C:/work/x"` then `open(p, "w")`. The same reason the
-            // shell scanner records `f="…"`: the destination is stated in
-            // plain sight one line earlier, and not reading it makes a
-            // knowable path unknowable.
-            ast::Stmt::Assign(assign) => {
-                let value = argument_value(&assign.value, &self.assigned);
-                for t in &assign.targets {
-                    if let ast::Expr::Name(n) = t {
-                        if (value.readable && !value.text.contains('$')) || value.indexed.is_some() {
-                            self.assigned.insert(n.id.to_string(), value.clone());
-                        } else {
-                            self.assigned.remove(n.id.as_str());
-                        }
-                    }
-                }
             }
             // Plain `import os` binds `os` to itself. Recording it is what
             // separates a MODULE path from a method on a local variable, so
@@ -2103,6 +2725,8 @@ pub fn parse(src: &str) -> Result<Scan, String> {
         receiver_origins: flow.receiver_origins,
         call_heads: flow.call_heads,
         call_arg_callables: flow.call_arg_callables,
+        call_arg_values: flow.call_arg_values,
+        call_arg_exprs: flow.call_arg_exprs,
         call_orders: execution_order.calls,
         ..Walk::default()
     };

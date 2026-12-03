@@ -499,6 +499,28 @@ pub struct Program {
     /// explicitly removes a shipped receiver gate during an overlay.
     #[serde(default)]
     pub receiver_from: Option<Vec<String>>,
+    /// Whether the Python object returned by this callable is immutable, so
+    /// calling methods on a local variable bound to its result preserves the
+    /// variable's origin and value expression instead of invalidating it.
+    /// Applies only to `python:` entries. `None` means the entry did not say;
+    /// `Some(false)` explicitly retracts a shipped claim during an overlay.
+    #[serde(default)]
+    pub immutable_result: Option<bool>,
+    /// Pure Python value operation evaluated statically by `guards` when all
+    /// inputs are statically known positional arguments (no keywords or
+    /// starred arguments). Closed set: `"none"`, `"path_construct"`,
+    /// `"posix_path_construct"`, `"windows_path_construct"`, `"path_join"`,
+    /// `"path_join_method"`, `"to_str"`. Applies only to `python:` entries
+    /// (`"path_join_method"` additionally requires method-shaped `python:.<name>`
+    /// entries). `None` preserves the base claim; `Some("none")` retracts it.
+    #[serde(default)]
+    pub value_op: Option<String>,
+    /// Pure attribute projections exposed by the Python object this callable
+    /// produces, mapping attribute names (ASCII identifiers) to closed
+    /// projection operations (`"path_parent"`). Applies only to `python:`
+    /// entries. `None` preserves the base claim; `Some({})` retracts it.
+    #[serde(default)]
+    pub value_attrs: Option<std::collections::BTreeMap<String, String>>,
     /// A `writes = "arg_<N>"` claim only writes when this call's OWN "mode"
     /// argument says so — python's `open(file, mode)` shape, where a
     /// read-mode call touches nothing on disk. `true` needs a `"mode"`
@@ -3337,6 +3359,721 @@ fn origin_has_tag(kb: &Knowledge, origin: &crate::syntax::ValueOrigin, tag: &str
                     && !producer_callback_possible(producer, arguments)
             })
         }
+        ValueOrigin::TrueDiv(left, right) => {
+            let is_path_div = (origin_has_tag(kb, left, "path")
+                && (origin_has_tag(kb, right, "path") || origin_has_tag(kb, right, "data")))
+                || (origin_has_tag(kb, right, "path") && origin_has_tag(kb, left, "data"));
+            is_path_div && (tag == "path" || tag == "data")
+        }
+        ValueOrigin::Attr { base, attr } => {
+            origin_attr_op(kb, base, attr) == Some("path_parent") && (tag == "path" || tag == "data")
+        }
+        ValueOrigin::AfterMethod(inner) => {
+            origin_is_immutable(kb, inner) && origin_has_tag(kb, inner, tag)
+        }
+    }
+}
+
+fn origin_attr_op<'k>(
+    kb: &'k Knowledge,
+    origin: &crate::syntax::ValueOrigin,
+    attr: &str,
+) -> Option<&'k str> {
+    use crate::syntax::ValueOrigin;
+    match origin {
+        ValueOrigin::AfterMethod(inner) => {
+            if origin_is_immutable(kb, inner) {
+                origin_attr_op(kb, inner, attr)
+            } else {
+                None
+            }
+        }
+        ValueOrigin::Call { head, receiver, arguments } => {
+            let unknown = ValueOrigin::Unknown;
+            let receiver = receiver.as_deref().unwrap_or(&unknown);
+            entries_for(kb, head, "python").find_map(|producer| {
+                if receiver_gate_holds(kb, producer, receiver)
+                    && !producer_callback_possible(producer, arguments)
+                {
+                    producer.value_attrs.as_ref()?.get(attr).map(String::as_str)
+                } else {
+                    None
+                }
+            })
+        }
+        ValueOrigin::TrueDiv(left, right) => {
+            if origin_has_tag(kb, left, "path")
+                && (origin_has_tag(kb, right, "path") || origin_has_tag(kb, right, "data"))
+            {
+                origin_attr_op(kb, left, attr)
+            } else if origin_has_tag(kb, right, "path") && origin_has_tag(kb, left, "data") {
+                origin_attr_op(kb, right, attr)
+            } else {
+                None
+            }
+        }
+        ValueOrigin::Attr { base, attr: inner_attr } => {
+            if origin_attr_op(kb, base, inner_attr) == Some("path_parent") {
+                origin_attr_op(kb, base, attr)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn origin_is_immutable(kb: &Knowledge, origin: &crate::syntax::ValueOrigin) -> bool {
+    use crate::syntax::ValueOrigin;
+    match origin {
+        ValueOrigin::Call { head, receiver, arguments } => {
+            let unknown = ValueOrigin::Unknown;
+            let receiver = receiver.as_deref().unwrap_or(&unknown);
+            entries_for(kb, head, "python").any(|producer| {
+                producer.immutable_result == Some(true)
+                    && receiver_gate_holds(kb, producer, receiver)
+                    && !producer_callback_possible(producer, arguments)
+            })
+        }
+        ValueOrigin::TrueDiv(left, right) => {
+            (origin_has_tag(kb, left, "path")
+                && origin_is_immutable(kb, left)
+                && (origin_has_tag(kb, right, "path") || origin_has_tag(kb, right, "data")))
+                || (origin_has_tag(kb, right, "path")
+                    && origin_is_immutable(kb, right)
+                    && origin_has_tag(kb, left, "data"))
+        }
+        ValueOrigin::Attr { base, attr } => {
+            origin_attr_op(kb, base, attr) == Some("path_parent") && origin_is_immutable(kb, base)
+        }
+        ValueOrigin::AfterMethod(inner) => origin_is_immutable(kb, inner),
+        // `Literal` also covers empty `{}`/`[]`, so never treat it as immutable here.
+        ValueOrigin::Unknown | ValueOrigin::Literal | ValueOrigin::Aggregate(_) => false,
+    }
+}
+
+/// Maximum byte length of a statically materialized Python path string.
+const MAX_MATERIALIZED_PATH_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathFlavor {
+    Posix,
+    Windows,
+}
+
+impl PathFlavor {
+    fn host() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Posix
+        }
+    }
+}
+
+enum EvalValue<'a> {
+    Str {
+        value: String,
+        immutable: bool,
+    },
+    Path {
+        value: String,
+        flavor: PathFlavor,
+        immutable: bool,
+        attrs: Option<&'a std::collections::BTreeMap<String, String>>,
+    },
+}
+
+/// Guards materialized Python paths against tokens Python treats literally
+/// (`~`, `$`, `%`, POSIX `\`, `\0`) that downstream shell normalization or
+/// env expansion (`paths::normalize`, `paths::expand_env`) would otherwise expand.
+fn is_safe_python_path(path: &str, flavor: PathFlavor) -> bool {
+    if path.len() > MAX_MATERIALIZED_PATH_BYTES {
+        return false;
+    }
+    if path.contains('\0') || path.contains('$') || path.contains('%') {
+        return false;
+    }
+    if path == "~" || path.starts_with("~/") || path.starts_with("~\\") {
+        return false;
+    }
+    if flavor == PathFlavor::Posix && path.contains('\\') {
+        return false;
+    }
+    true
+}
+
+/// Host-flavor safety check for plain Python string literals passed to `os.chdir`
+/// (evaluated `ValueExpr::Path` expressions already pass `is_safe_python_path`).
+/// Rejects `\0`, leading `~`, and POSIX `\` (which `paths::normalize` would expand
+/// differently from Python) while preserving readable literal `$?` directory names
+/// pinned by `python_directory_walk_test`.
+pub(crate) fn is_safe_python_chdir_literal(path: &str) -> bool {
+    if path.len() > MAX_MATERIALIZED_PATH_BYTES || path.contains('\0') {
+        return false;
+    }
+    if path == "~" || path.starts_with("~/") || path.starts_with("~\\") {
+        return false;
+    }
+    if PathFlavor::host() == PathFlavor::Posix && path.contains('\\') {
+        return false;
+    }
+    true
+}
+
+fn is_expandable_arg_value(cmd: &Cmd, candidate: &str) -> bool {
+    for &idx in &cmd.expandable_args {
+        let Some(raw) = cmd.args.get(idx) else {
+            continue;
+        };
+        if raw == candidate {
+            return true;
+        }
+        if cmd.keyword_args.contains(&idx) {
+            if let Some((_, val)) = raw.split_once('=') {
+                if val == candidate {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Splits a Windows path into `(drive_or_unc, has_root, tail)` matching CPython `ntpath`/`PureWindowsPath`.
+fn split_windows_anchor(p: &str) -> (Option<&str>, bool, &str) {
+    let b = p.as_bytes();
+    let is_sep = |c: u8| c == b'/' || c == b'\\';
+    // UNC anchor: `//host/share[/tail]` or `\\host\share[\tail]`.
+    if b.len() >= 2 && is_sep(b[0]) && is_sep(b[1]) {
+        if b.len() >= 3 && is_sep(b[2]) {
+            // `///...` collapses to root-only without UNC drive in CPython.
+            let mut idx = 0;
+            while idx < b.len() && is_sep(b[idx]) {
+                idx += 1;
+            }
+            return (None, true, &p[idx..]);
+        }
+        let rest = &p[2..];
+        let mut sep_positions = rest.bytes().enumerate().filter(|&(_, c)| is_sep(c)).map(|(i, _)| i);
+        if let Some(host_end) = sep_positions.next() {
+            if host_end > 0 {
+                let after_host = &rest[host_end + 1..];
+                if let Some(share_end) = after_host.bytes().position(is_sep) {
+                    if share_end > 0 {
+                        let drv_end = 2 + host_end + 1 + share_end;
+                        return (Some(&p[..drv_end]), true, &p[drv_end + 1..]);
+                    }
+                } else if !after_host.is_empty() {
+                    return (Some(p), true, "");
+                }
+            }
+        }
+        // Incomplete UNC prefix (`//` or `//host`): still rooted UNC anchor so LHS is discarded.
+        return (Some(p), true, "");
+    }
+    // Drive letter: `C:` optionally followed by `/` or `\`.
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        if b.len() >= 3 && is_sep(b[2]) {
+            return (Some(&p[..2]), true, &p[3..]);
+        }
+        return (Some(&p[..2]), false, &p[2..]);
+    }
+    // Root-relative (no drive): `/...` or `\...`.
+    if !b.is_empty() && is_sep(b[0]) {
+        return (None, true, &p[1..]);
+    }
+    (None, false, p)
+}
+
+fn join_posix_pathlib(parts: &[&str]) -> String {
+    let mut acc = String::new();
+    for &seg in parts {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg.starts_with('/') {
+            acc.clear();
+            acc.push_str(seg);
+        } else if acc.is_empty() || acc == "." {
+            acc.clear();
+            acc.push_str(seg);
+        } else if acc.ends_with('/') {
+            acc.push_str(seg);
+        } else {
+            acc.push('/');
+            acc.push_str(seg);
+        }
+    }
+    if acc.is_empty() {
+        ".".to_string()
+    } else {
+        acc
+    }
+}
+
+fn join_posix_os(parts: &[&str]) -> Option<String> {
+    let (&first, rest) = parts.split_first()?;
+    let mut path = first.to_string();
+    for &b in rest {
+        if b.starts_with('/') {
+            path.clear();
+            path.push_str(b);
+        } else if path.is_empty() || path.ends_with('/') {
+            path.push_str(b);
+        } else {
+            path.push('/');
+            path.push_str(b);
+        }
+    }
+    Some(path)
+}
+
+fn join_windows_step(acc: &mut String, seg: &str, os_mode: bool) {
+    if seg.is_empty() {
+        if os_mode && !acc.is_empty() && !acc.ends_with('/') && !acc.ends_with('\\') && !acc.ends_with(':') {
+            acc.push('/');
+        }
+        return;
+    }
+    let (a_drv, _a_root, _a_tail) = split_windows_anchor(acc);
+    let a_drv_owned = a_drv.map(str::to_string);
+    let (b_drv, b_root, b_tail) = split_windows_anchor(seg);
+    match (b_drv, b_root) {
+        // Full drive+root (`D:/evil`) or UNC (`//host/share/f`) discards entire LHS.
+        (Some(_), true) => {
+            acc.clear();
+            acc.push_str(seg);
+        }
+        // Root-relative (`/etc/passwd`): preserves LHS drive if present.
+        (None, true) => {
+            if let Some(drv) = a_drv_owned {
+                acc.clear();
+                acc.push_str(&drv);
+                acc.push('/');
+                acc.push_str(b_tail);
+            } else {
+                acc.clear();
+                acc.push_str(seg);
+            }
+        }
+        // Drive-relative (`D:sub` or `c:sub`): differing drive discards LHS; same drive appends tail.
+        (Some(bd), false) => {
+            if a_drv_owned.as_deref().is_some_and(|ad| ad.eq_ignore_ascii_case(bd)) {
+                if !b_tail.is_empty() {
+                    if !acc.ends_with('/') && !acc.ends_with('\\') && !acc.ends_with(':') {
+                        acc.push('/');
+                    }
+                    acc.push_str(b_tail);
+                }
+            } else {
+                acc.clear();
+                acc.push_str(seg);
+            }
+        }
+        // Plain relative segment.
+        (None, false) => {
+            if acc.is_empty() || (!os_mode && acc == ".") {
+                acc.clear();
+                acc.push_str(seg);
+            } else if acc.ends_with('/') || acc.ends_with('\\') || acc.ends_with(':') {
+                acc.push_str(seg);
+            } else {
+                acc.push('/');
+                acc.push_str(seg);
+            }
+        }
+    }
+}
+
+fn join_windows_pathlib(parts: &[&str]) -> String {
+    let mut acc = String::new();
+    for &seg in parts {
+        join_windows_step(&mut acc, seg, false);
+    }
+    if acc.is_empty() {
+        ".".to_string()
+    } else {
+        acc
+    }
+}
+
+fn join_windows_os(parts: &[&str]) -> Option<String> {
+    let (&first, rest) = parts.split_first()?;
+    let mut acc = first.to_string();
+    for &seg in rest {
+        join_windows_step(&mut acc, seg, true);
+    }
+    Some(acc)
+}
+
+fn join_pathlib(parts: &[&str], flavor: PathFlavor) -> String {
+    match flavor {
+        PathFlavor::Posix => join_posix_pathlib(parts),
+        PathFlavor::Windows => join_windows_pathlib(parts),
+    }
+}
+
+fn join_os(parts: &[&str], flavor: PathFlavor) -> Option<String> {
+    match flavor {
+        PathFlavor::Posix => join_posix_os(parts),
+        PathFlavor::Windows => join_windows_os(parts),
+    }
+}
+
+/// Lexical `PurePath.parent`. Fails closed (`None`) on any `..` segment because
+/// CPython `PurePath` does not collapse `..` prior to taking `.parent`.
+fn lexical_parent(path: &str, flavor: PathFlavor) -> Option<String> {
+    match flavor {
+        PathFlavor::Posix => {
+            if path.split('/').any(|seg| seg == "..") {
+                return None;
+            }
+            if path.is_empty() || path == "." {
+                return Some(".".to_string());
+            }
+            // Preserve POSIX `//` root vs `/` root.
+            let (anchor, rest) = if path.starts_with("//") && !path.starts_with("///") {
+                ("//", &path[2..])
+            } else if let Some(stripped) = path.strip_prefix('/') {
+                ("/", stripped)
+            } else {
+                ("", path)
+            };
+            let mut segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+            if segs.is_empty() {
+                return Some(if anchor.is_empty() { ".".to_string() } else { anchor.to_string() });
+            }
+            segs.pop();
+            if segs.is_empty() {
+                Some(if anchor.is_empty() { ".".to_string() } else { anchor.to_string() })
+            } else if anchor.is_empty() {
+                Some(segs.join("/"))
+            } else {
+                Some(format!("{anchor}{}", segs.join("/")))
+            }
+        }
+        PathFlavor::Windows => {
+            if path.split(|c| c == '/' || c == '\\').any(|seg| seg == "..") {
+                return None;
+            }
+            if path.is_empty() || path == "." {
+                return Some(".".to_string());
+            }
+            let (drv, has_root, tail) = split_windows_anchor(path);
+            let mut segs: Vec<&str> = tail
+                .split(|c| c == '/' || c == '\\')
+                .filter(|s| !s.is_empty() && *s != ".")
+                .collect();
+            let rebuild_anchor = || -> String {
+                match (drv, has_root) {
+                    (Some(d), true) if d.starts_with("//") || d.starts_with("\\\\") => d.to_string(),
+                    (Some(d), true) => format!("{d}/"),
+                    (Some(d), false) => d.to_string(),
+                    (None, true) => "/".to_string(),
+                    (None, false) => ".".to_string(),
+                }
+            };
+            if segs.is_empty() {
+                return Some(rebuild_anchor());
+            }
+            segs.pop();
+            if segs.is_empty() {
+                return Some(rebuild_anchor());
+            }
+            let joined = segs.join("/");
+            match (drv, has_root) {
+                (Some(d), true) => Some(format!("{d}/{joined}")),
+                (Some(d), false) => Some(format!("{d}{joined}")),
+                (None, true) => Some(format!("/{joined}")),
+                (None, false) => Some(joined),
+            }
+        }
+    }
+}
+
+fn eval_value_expr<'k>(
+    kb: &'k Knowledge,
+    expr: &crate::syntax::ValueExpr,
+    indexed: Option<&dyn Fn(&crate::syntax::IndexedValueRef) -> Option<String>>,
+) -> Option<EvalValue<'k>> {
+    use crate::syntax::ValueExpr;
+    match expr {
+        ValueExpr::Str(s) => Some(EvalValue::Str { value: s.clone(), immutable: true }),
+        ValueExpr::Indexed(reference) => {
+            let value = indexed?(reference)?;
+            Some(EvalValue::Str { value, immutable: true })
+        }
+        ValueExpr::StrAdd(left, right) => {
+            let EvalValue::Str { value: lv, .. } = eval_value_expr(kb, left, indexed)? else {
+                return None;
+            };
+            let EvalValue::Str { value: rv, .. } = eval_value_expr(kb, right, indexed)? else {
+                return None;
+            };
+            let combined = format!("{lv}{rv}");
+            if combined.len() > MAX_MATERIALIZED_PATH_BYTES {
+                return None;
+            }
+            Some(EvalValue::Str { value: combined, immutable: true })
+        }
+        ValueExpr::FString(parts) => {
+            let mut out = String::new();
+            for part in parts {
+                let text = match eval_value_expr(kb, part, indexed)? {
+                    EvalValue::Str { value, .. } | EvalValue::Path { value, .. } => value,
+                };
+                if out.len().saturating_add(text.len()) > MAX_MATERIALIZED_PATH_BYTES {
+                    return None;
+                }
+                out.push_str(&text);
+            }
+            Some(EvalValue::Str { value: out, immutable: true })
+        }
+        ValueExpr::TrueDiv(left, right) => {
+            let lv = eval_value_expr(kb, left, indexed)?;
+            let rv = eval_value_expr(kb, right, indexed)?;
+            match (lv, rv) {
+                (
+                    EvalValue::Path { value: l, flavor: lf, immutable: li, attrs: la },
+                    EvalValue::Path { value: r, flavor: rf, immutable: ri, .. },
+                ) => {
+                    if lf != rf {
+                        return None;
+                    }
+                    let joined = join_pathlib(&[&l, &r], lf);
+                    if joined.len() > MAX_MATERIALIZED_PATH_BYTES {
+                        return None;
+                    }
+                    Some(EvalValue::Path { value: joined, flavor: lf, immutable: li && ri, attrs: la })
+                }
+                (
+                    EvalValue::Path { value: l, flavor: lf, immutable: li, attrs: la },
+                    EvalValue::Str { value: r, .. },
+                ) => {
+                    let joined = join_pathlib(&[&l, &r], lf);
+                    if joined.len() > MAX_MATERIALIZED_PATH_BYTES {
+                        return None;
+                    }
+                    Some(EvalValue::Path { value: joined, flavor: lf, immutable: li, attrs: la })
+                }
+                (
+                    EvalValue::Str { value: l, .. },
+                    EvalValue::Path { value: r, flavor: rf, immutable: ri, attrs: ra },
+                ) => {
+                    let joined = join_pathlib(&[&l, &r], rf);
+                    if joined.len() > MAX_MATERIALIZED_PATH_BYTES {
+                        return None;
+                    }
+                    Some(EvalValue::Path { value: joined, flavor: rf, immutable: ri, attrs: ra })
+                }
+                (EvalValue::Str { .. }, EvalValue::Str { .. }) => None,
+            }
+        }
+        ValueExpr::Attr { base, attr } => {
+            let EvalValue::Path { value, flavor, immutable, attrs } =
+                eval_value_expr(kb, base, indexed)?
+            else {
+                return None;
+            };
+            match attrs.and_then(|m| m.get(attr).map(String::as_str)) {
+                Some("path_parent") => {
+                    let parent = lexical_parent(&value, flavor)?;
+                    Some(EvalValue::Path { value: parent, flavor, immutable, attrs })
+                }
+                _ => None,
+            }
+        }
+        ValueExpr::AfterMethod(inner) => match eval_value_expr(kb, inner, indexed)? {
+            EvalValue::Str { value, immutable: true } => {
+                Some(EvalValue::Str { value, immutable: true })
+            }
+            EvalValue::Path { value, flavor, immutable: true, attrs } => {
+                Some(EvalValue::Path { value, flavor, immutable: true, attrs })
+            }
+            _ => None,
+        },
+        ValueExpr::Call { head, receiver, args } => {
+            let prog = entries_for(kb, head, "python").find(|p| p.value_op.is_some())?;
+            let op = prog.value_op.as_deref()?;
+            let immutable = prog.immutable_result == Some(true);
+            let attrs = prog.value_attrs.as_ref();
+            match op {
+                "none" => None,
+                "path_construct" | "posix_path_construct" | "windows_path_construct" => {
+                    if receiver.is_some() {
+                        return None;
+                    }
+                    let flavor = match op {
+                        "posix_path_construct" => PathFlavor::Posix,
+                        "windows_path_construct" => PathFlavor::Windows,
+                        _ => PathFlavor::host(),
+                    };
+                    let mut segs = Vec::with_capacity(args.len());
+                    for arg in args {
+                        match eval_value_expr(kb, arg, indexed)? {
+                            EvalValue::Str { value, .. } => segs.push(value),
+                            EvalValue::Path { value, flavor: af, .. } => {
+                                if af != flavor {
+                                    return None;
+                                }
+                                segs.push(value);
+                            }
+                        }
+                    }
+                    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                    let joined = join_pathlib(&refs, flavor);
+                    if joined.len() > MAX_MATERIALIZED_PATH_BYTES {
+                        return None;
+                    }
+                    Some(EvalValue::Path { value: joined, flavor, immutable, attrs })
+                }
+                "path_join_method" => {
+                    let recv_expr = receiver.as_deref()?;
+                    let EvalValue::Path { value: base, flavor, .. } =
+                        eval_value_expr(kb, recv_expr, indexed)?
+                    else {
+                        return None;
+                    };
+                    if let Some(req_tags) = prog.receiver_from.as_deref() {
+                        if !req_tags.is_empty()
+                            && !req_tags.iter().any(|t| t == "path" || t == "data")
+                        {
+                            return None;
+                        }
+                    }
+                    let mut segs = Vec::with_capacity(args.len() + 1);
+                    segs.push(base);
+                    for arg in args {
+                        match eval_value_expr(kb, arg, indexed)? {
+                            EvalValue::Str { value, .. } => segs.push(value),
+                            EvalValue::Path { value, flavor: af, .. } => {
+                                if af != flavor {
+                                    return None;
+                                }
+                                segs.push(value);
+                            }
+                        }
+                    }
+                    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                    let joined = join_pathlib(&refs, flavor);
+                    if joined.len() > MAX_MATERIALIZED_PATH_BYTES {
+                        return None;
+                    }
+                    Some(EvalValue::Path { value: joined, flavor, immutable, attrs })
+                }
+                "path_join" => {
+                    if receiver.is_some() || args.is_empty() {
+                        return None;
+                    }
+                    let flavor = PathFlavor::host();
+                    let mut segs = Vec::with_capacity(args.len());
+                    for arg in args {
+                        match eval_value_expr(kb, arg, indexed)? {
+                            EvalValue::Str { value, .. } => segs.push(value),
+                            EvalValue::Path { value, flavor: af, .. } => {
+                                if af != flavor {
+                                    return None;
+                                }
+                                segs.push(value);
+                            }
+                        }
+                    }
+                    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                    let joined = join_os(&refs, flavor)?;
+                    if joined.len() > MAX_MATERIALIZED_PATH_BYTES {
+                        return None;
+                    }
+                    Some(EvalValue::Str { value: joined, immutable })
+                }
+                "to_str" => {
+                    if receiver.is_some() || args.len() != 1 {
+                        return None;
+                    }
+                    let value = match eval_value_expr(kb, &args[0], indexed)? {
+                        EvalValue::Str { value, .. } | EvalValue::Path { value, .. } => value,
+                    };
+                    if value.len() > MAX_MATERIALIZED_PATH_BYTES {
+                        return None;
+                    }
+                    Some(EvalValue::Str { value, immutable })
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Evaluates structural `cmd.arg_exprs` against `kb` and materializes proven
+/// values onto `cmd.args`. Unverified or unsafe path expressions are actively
+/// reset to `MARKER` (`"$?"`) and marked in `cmd.unread_args` so no legacy
+/// scanner fallback (such as 1-arg non-path calls) can fail open.
+pub fn resolve_cmd_arg_exprs_with(
+    kb: &Knowledge,
+    cmd: &mut Cmd,
+    indexed: Option<&dyn Fn(&crate::syntax::IndexedValueRef) -> Option<String>>,
+) {
+    if cmd.arg_exprs.is_empty() {
+        return;
+    }
+    let arg_exprs = std::mem::take(&mut cmd.arg_exprs);
+    for (arg_idx, expr) in arg_exprs {
+        if arg_idx >= cmd.args.len() {
+            continue;
+        }
+        // A bare `sys.argv[k]` slot already substituted by `join_snippet_args`
+        // keeps its raw outer-shell token so the engine's fixed-point shell
+        // resolver handles outer `$VAR` expansion identically to prior releases.
+        if matches!(expr, crate::syntax::ValueExpr::Indexed(_))
+            && cmd.expandable_args.contains(&arg_idx)
+        {
+            continue;
+        }
+        let materialized = match eval_value_expr(kb, &expr, indexed) {
+            Some(EvalValue::Path { value, flavor, .. }) if is_safe_python_path(&value, flavor) => {
+                Some(value)
+            }
+            Some(EvalValue::Str { value, .. })
+                if value.len() <= MAX_MATERIALIZED_PATH_BYTES && !value.contains('\0') =>
+            {
+                Some(value)
+            }
+            _ => None,
+        };
+        let is_kw = cmd.keyword_args.contains(&arg_idx);
+        match materialized {
+            Some(resolved) => {
+                if is_kw {
+                    if let Some((name, _)) = cmd.args[arg_idx].split_once('=') {
+                        cmd.args[arg_idx] = format!("{name}={resolved}");
+                        cmd.unread_args.remove(&arg_idx);
+                    }
+                } else {
+                    cmd.args[arg_idx] = resolved;
+                    cmd.unread_args.remove(&arg_idx);
+                }
+            }
+            None => {
+                if is_kw {
+                    if let Some((name, _)) = cmd.args[arg_idx].split_once('=') {
+                        cmd.args[arg_idx] = format!("{name}={}", crate::python::MARKER);
+                    }
+                } else {
+                    cmd.args[arg_idx] = crate::python::MARKER.to_string();
+                }
+                cmd.unread_args.insert(arg_idx);
+            }
+        }
+    }
+}
+
+fn resolved_cmd<'a>(kb: &Knowledge, cmd: &'a Cmd) -> std::borrow::Cow<'a, Cmd> {
+    if cmd.arg_exprs.is_empty() {
+        std::borrow::Cow::Borrowed(cmd)
+    } else {
+        let mut owned = cmd.clone();
+        resolve_cmd_arg_exprs_with(kb, &mut owned, None);
+        std::borrow::Cow::Owned(owned)
     }
 }
 
@@ -4396,6 +5133,7 @@ fn after_exec_commands(prog: &Program, args: &[String]) -> (Vec<Cmd>, Vec<String
                 by_reference: false,
                 env_assigns: Default::default(),
                 is_intra_command_function: false,
+                arg_exprs: Default::default(),
             }),
             None => unlocated.push(format!(
                 "`{a}` is followed straight by its terminator, so vouch cannot tell what it \
@@ -4818,7 +5556,45 @@ fn join_snippet_args(
                 *argument = value.to_string();
             }
             cmd.unread_args.remove(&arg_index);
+            cmd.expandable_args.insert(arg_index);
         }
+    }
+}
+
+/// Evaluates `cmd.arg_exprs` on every Python command in `scan`, resolving
+/// nested `ValueExpr::Indexed` (`sys.argv[k]`) through the enclosing wrapper's
+/// `snippet_args` and shell assignments/environment.
+#[allow(clippy::too_many_arguments)]
+fn resolve_snippet_arg_exprs(
+    kb: &Knowledge,
+    prog: &Program,
+    scan: &mut SnippetScan,
+    source_spelling: Option<&str>,
+    trailing: &[String],
+    args_complete: bool,
+    args_from_input: bool,
+    env_assigns: &std::collections::HashMap<String, Option<String>>,
+    cwd: Option<&str>,
+) {
+    let lookup = |reference: &crate::syntax::IndexedValueRef| -> Option<String> {
+        if !args_complete || args_from_input {
+            return None;
+        }
+        let declarations = prog.snippet_args.as_deref()?;
+        let declaration = declarations.iter().find(|d| d.name == reference.name)?;
+        let raw = if declaration.source_at == Some(reference.index) {
+            source_spelling
+        } else if reference.index >= declaration.trailing_from {
+            trailing.get(reference.index - declaration.trailing_from).map(String::as_str)
+        } else {
+            None
+        }?;
+        let unquoted = crate::paths::unquote_snippet(raw);
+        let with_assigns = crate::paths::resolve_with_assignments(&unquoted, env_assigns, cwd);
+        Some(crate::paths::expand_env(&with_assigns))
+    };
+    for cmd in &mut scan.cmds {
+        resolve_cmd_arg_exprs_with(kb, cmd, Some(&lookup));
     }
 }
 
@@ -5268,6 +6044,12 @@ pub fn expand_wrappers_forking_with_context(
             return;
         }
         for (i, cmd) in cmds.iter().enumerate() {
+            let resolved_cow = if lang == "python" {
+                resolved_cmd(kb, cmd)
+            } else {
+                std::borrow::Cow::Borrowed(cmd)
+            };
+            let cmd = resolved_cow.as_ref();
             // This occurrence's own facts, read positionally with a fail-closed
             // default: a short or absent array must degrade to asking, never to
             // reading a neighbour's answer. Hoisted above the pushes so the
@@ -5383,6 +6165,7 @@ pub fn expand_wrappers_forking_with_context(
                                     by_reference: false,
                                     env_assigns: cmd.env_assigns.clone(),
                                     is_intra_command_function: false,
+                                    arg_exprs: Default::default(),
                                 }],
                                 args_complete: vec![own_args_complete],
                                 ..SnippetScan::default()
@@ -5480,6 +6263,19 @@ pub fn expand_wrappers_forking_with_context(
                                 own_args_complete,
                                 from_input,
                             );
+                            if lang == "python" {
+                                resolve_snippet_arg_exprs(
+                                    kb,
+                                    prog,
+                                    &mut scan,
+                                    Some(&found.source_spelling),
+                                    &found.trailing,
+                                    own_args_complete,
+                                    from_input,
+                                    &cmd.env_assigns,
+                                    cwd,
+                                );
+                            }
                             next_lang = lang;
                             scan
                         }
@@ -5616,6 +6412,7 @@ pub fn expand_wrappers_forking_with_context(
                                             by_reference: false,
                                             env_assigns: cmd.env_assigns.clone(),
                                             is_intra_command_function: false,
+                                            arg_exprs: Default::default(),
                                         };
                                         out.occurrences[self_idx].provenance = SourceProvenance::LocatedSnippet;
                                         next_lang = prog.wrap_lang.clone();
@@ -5651,6 +6448,7 @@ pub fn expand_wrappers_forking_with_context(
                                         by_reference: false,
                                         env_assigns: cmd.env_assigns.clone(),
                                         is_intra_command_function: false,
+                                        arg_exprs: Default::default(),
                                     };
                                     out.occurrences[self_idx].provenance = SourceProvenance::LocatedSnippet;
                                     next_lang = prog.wrap_lang.clone();
@@ -5719,6 +6517,7 @@ pub fn expand_wrappers_forking_with_context(
                                         by_reference: false,
                                         env_assigns: cmd.env_assigns.clone(),
                                         is_intra_command_function: false,
+                                        arg_exprs: Default::default(),
                                     }],
                                     args_complete: vec![own_args_complete],
                                     ..SnippetScan::default()
@@ -5895,6 +6694,19 @@ pub fn expand_wrappers_forking_with_context(
                             own_args_complete,
                             from_input,
                         );
+                        if consumed_lang == "python" {
+                            resolve_snippet_arg_exprs(
+                                kb,
+                                entry,
+                                &mut scan,
+                                source_spelling,
+                                trailing,
+                                own_args_complete,
+                                from_input,
+                                &cmd.env_assigns,
+                                cwd,
+                            );
+                        }
                     }
                     if !scan.cmds.is_empty() {
                         let mut scan = scan;
@@ -6020,6 +6832,9 @@ pub fn expand_wrappers_forking_with_context(
                                             .env_assigns
                                             .entry(k.clone())
                                             .or_insert_with(|| v.clone());
+                                    }
+                                    if consumed_lang == "python" {
+                                        resolve_cmd_arg_exprs_with(kb, inner_cmd, None);
                                     }
                                 }
                                 let mut inner_scopes: Vec<usize> = Vec::new();
@@ -6826,6 +7641,12 @@ fn mode_says_write(prog: &Program, eff: &[String], padding: &HashSet<usize>, bas
 
 /// Paths this command reads from, per the knowledge file.
 pub fn read_targets_in(kb: &Knowledge, cmd: &Cmd, lang: &str) -> Vec<String> {
+    let resolved = if lang == "python" {
+        resolved_cmd(kb, cmd)
+    } else {
+        std::borrow::Cow::Borrowed(cmd)
+    };
+    let cmd = resolved.as_ref();
     let mut out = Vec::new();
     for prog in entries_for_cmd(kb, cmd, lang) {
         if prog.reads.is_empty() {
@@ -6884,6 +7705,16 @@ pub fn read_targets_in(kb: &Knowledge, cmd: &Cmd, lang: &str) -> Vec<String> {
             _ => {}
         }
     }
+    if lang == "python" {
+        for p in &mut out {
+            if *p != crate::python::MARKER
+                && !is_expandable_arg_value(cmd, p)
+                && !is_safe_python_path(p, PathFlavor::host())
+            {
+                *p = crate::python::MARKER.to_string();
+            }
+        }
+    }
     out
 }
 
@@ -6895,6 +7726,12 @@ pub fn written_paths(kb: &Knowledge, cmd: &Cmd) -> WriteTargets {
 }
 
 pub fn written_paths_in(kb: &Knowledge, cmd: &Cmd, lang: &str) -> WriteTargets {
+    let resolved = if lang == "python" {
+        resolved_cmd(kb, cmd)
+    } else {
+        std::borrow::Cow::Borrowed(cmd)
+    };
+    let cmd = resolved.as_ref();
     let mut out = WriteTargets::default();
     let verb_grammar = verb_vocab(kb, cmd, lang);
     for prog in entries_for_cmd(kb, cmd, lang) {
@@ -7505,6 +8342,16 @@ pub fn written_paths_in(kb: &Knowledge, cmd: &Cmd, lang: &str) -> WriteTargets {
         }
         if cmd.by_reference && prog.subcommand_options.iter().any(|so| !so.write_flags.is_empty()) {
             push_write_target(&mut out, crate::python::MARKER);
+        }
+    }
+    if lang == "python" {
+        for p in &mut out.paths {
+            if *p != crate::python::MARKER
+                && !is_expandable_arg_value(cmd, p)
+                && !is_safe_python_path(p, PathFlavor::host())
+            {
+                *p = crate::python::MARKER.to_string();
+            }
         }
     }
     out

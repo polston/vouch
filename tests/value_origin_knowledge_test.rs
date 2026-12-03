@@ -80,5 +80,75 @@ fn origin_tags_use_the_shared_ascii_identifier_grammar() {
 
 #[test]
 fn origin_claims_remain_available_after_schema_ten() {
-    assert!(KNOWLEDGE_SCHEMA_VERSION >= 10);
+    assert!(KNOWLEDGE_SCHEMA_VERSION >= 18);
+}
+
+#[test]
+fn value_op_immutable_result_and_value_attrs_validate_and_retract() {
+    assert!(validate_text(
+        "[[program]]\nmatch = [\"python:pathlib.Path\"]\nproduces = [\"path\", \"data\"]\nimmutable_result = true\nvalue_op = \"path_construct\"\nvalue_attrs = { parent = \"path_parent\" }\n"
+    )
+    .is_ok());
+
+    assert!(validate_text(
+        "[[program]]\nmatch = [\"python:.joinpath\"]\nreceiver_from = [\"path\"]\nproduces = [\"path\", \"data\"]\nimmutable_result = true\nvalue_op = \"path_join_method\"\nvalue_attrs = { parent = \"path_parent\" }\n"
+    )
+    .is_ok());
+
+    // Non-python entries must be refused for all three fields.
+    for bad in [
+        "[[program]]\nmatch = [\"ls\"]\nimmutable_result = true\n",
+        "[[program]]\nmatch = [\"ls\"]\nvalue_op = \"to_str\"\n",
+        "[[program]]\nmatch = [\"ls\"]\nvalue_attrs = { parent = \"path_parent\" }\n",
+    ] {
+        let err = validate_text(bad).expect_err("non-python entry must fail");
+        assert!(err.contains("python:"), "{err}");
+    }
+
+    // Unknown value_op, non-method path_join_method, invalid value_attrs key/op must be refused.
+    assert!(validate_text(
+        "[[program]]\nmatch = [\"python:foo\"]\nvalue_op = \"bogus\"\n"
+    )
+    .is_err());
+    assert!(validate_text(
+        "[[program]]\nmatch = [\"python:os.path.join\"]\nvalue_op = \"path_join_method\"\n"
+    )
+    .is_err());
+    assert!(validate_text(
+        "[[program]]\nmatch = [\"python:pathlib.Path\"]\nvalue_attrs = { \"9bad\" = \"path_parent\" }\n"
+    )
+    .is_err());
+    assert!(validate_text(
+        "[[program]]\nmatch = [\"python:pathlib.Path\"]\nvalue_attrs = { parent = \"unknown_op\" }\n"
+    )
+    .is_err());
+
+    // Overlay absence preserves; explicit false / "none" / {} retracts.
+    let base = load(
+        "[[program]]\nmatch = [\"python:pathlib.Path\"]\nimmutable_result = true\nvalue_op = \"path_construct\"\nvalue_attrs = { parent = \"path_parent\" }\n",
+    )
+    .expect("base parses");
+    let absent = merge(
+        base.clone(),
+        load("[[program]]\nmatch = [\"python:pathlib.Path\"]\n").expect("absent parses"),
+    );
+    let kept = program(&absent, "python:pathlib.Path");
+    assert_eq!(kept.immutable_result, Some(true));
+    assert_eq!(kept.value_op.as_deref(), Some("path_construct"));
+    assert_eq!(
+        kept.value_attrs.as_ref().and_then(|m| m.get("parent")).map(String::as_str),
+        Some("path_parent")
+    );
+
+    let retracted = merge(
+        base,
+        load(
+            "[[program]]\nmatch = [\"python:pathlib.Path\"]\nimmutable_result = false\nvalue_op = \"none\"\nvalue_attrs = {}\n",
+        )
+        .expect("retraction parses"),
+    );
+    let off = program(&retracted, "python:pathlib.Path");
+    assert_eq!(off.immutable_result, Some(false));
+    assert_eq!(off.value_op.as_deref(), Some("none"));
+    assert_eq!(off.value_attrs, Some(std::collections::BTreeMap::new()));
 }

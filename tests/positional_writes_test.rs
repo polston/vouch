@@ -21,6 +21,7 @@ fn cmd(head: &str, args: &[&str]) -> Cmd {
         by_reference: false,
         is_intra_command_function: false,
         expandable_args: Default::default(),
+        arg_exprs: Default::default(),
     }
 }
 

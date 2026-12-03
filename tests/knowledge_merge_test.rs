@@ -27,6 +27,7 @@ fn cmd(head: &str, args: &[&str]) -> Cmd {
         by_reference: false,
         is_intra_command_function: false,
         expandable_args: Default::default(),
+        arg_exprs: Default::default(),
     }
 }
 fn prog<'a>(k: &'a Knowledge, name: &str) -> &'a vouch::guards::Program {
@@ -922,6 +923,12 @@ fn overlay_is_exhaustive_over_every_program_field() {
             volume_flags: vec!["-v".to_string(), "--volume".to_string()],
             mount_flags: vec!["--mount".to_string()],
         }),
+        immutable_result: Some(true),
+        value_op: Some("path_construct".to_string()),
+        value_attrs: Some(std::collections::BTreeMap::from([(
+            "parent".to_string(),
+            "path_parent".to_string(),
+        )])),
     };
     // The shipped side is otherwise blank, except for the two fields whose
     // documented semantics only show up against a non-empty starting point:
@@ -1186,6 +1193,16 @@ fn overlay_is_exhaustive_over_every_program_field() {
             mount_flags: vec!["--mount".to_string()],
         }),
         "container_volume did not arrive"
+    );
+    assert_eq!(p.immutable_result, Some(true), "immutable_result did not arrive");
+    assert_eq!(p.value_op.as_deref(), Some("path_construct"), "value_op did not arrive");
+    assert_eq!(
+        p.value_attrs,
+        Some(std::collections::BTreeMap::from([(
+            "parent".to_string(),
+            "path_parent".to_string(),
+        )])),
+        "value_attrs did not arrive"
     );
 
     // The powershell portion of base's original (unscoped) claim for "p"
@@ -1904,25 +1921,20 @@ fn post_merge_validation_catches_run_dir_flags_missing_from_merged_value_options
     std::fs::create_dir_all(&dir).unwrap();
     let shipped = dir.join("knowledge.toml");
     let mine = dir.join("my-knowledge.toml");
+    let ver = vouch::knowledge::KNOWLEDGE_SCHEMA_VERSION;
     std::fs::write(
         &shipped,
-        r#"
-version = 17
-[[program]]
-match = ["tool"]
-value_options = ["-C"]
-"#,
+        format!(
+            "\nversion = {ver}\n[[program]]\nmatch = [\"tool\"]\nvalue_options = [\"-C\"]\n"
+        ),
     )
     .unwrap();
     // In isolation, mine has empty value_options, so validate() ignores run_dir_flags.
     std::fs::write(
         &mine,
-        r#"
-version = 17
-[[program]]
-match = ["tool"]
-run_dir_flags = ["--dir"]
-"#,
+        format!(
+            "\nversion = {ver}\n[[program]]\nmatch = [\"tool\"]\nrun_dir_flags = [\"--dir\"]\n"
+        ),
     )
     .unwrap();
 
@@ -1948,25 +1960,19 @@ fn post_merge_validation_passes_when_flag_present_in_merged_value_options() {
     std::fs::create_dir_all(&dir).unwrap();
     let shipped = dir.join("knowledge.toml");
     let mine = dir.join("my-knowledge.toml");
+    let ver = vouch::knowledge::KNOWLEDGE_SCHEMA_VERSION;
     std::fs::write(
         &shipped,
-        r#"
-version = 17
-[[program]]
-match = ["tool"]
-value_options = ["-C"]
-"#,
+        format!(
+            "\nversion = {ver}\n[[program]]\nmatch = [\"tool\"]\nvalue_options = [\"-C\"]\n"
+        ),
     )
     .unwrap();
     std::fs::write(
         &mine,
-        r#"
-version = 17
-[[program]]
-match = ["tool"]
-value_options = ["-C", "--dir"]
-run_dir_flags = ["--dir"]
-"#,
+        format!(
+            "\nversion = {ver}\n[[program]]\nmatch = [\"tool\"]\nvalue_options = [\"-C\", \"--dir\"]\nrun_dir_flags = [\"--dir\"]\n"
+        ),
     )
     .unwrap();
 

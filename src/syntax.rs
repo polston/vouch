@@ -60,6 +60,11 @@ pub struct Cmd {
     /// True when this command's head refers to an intra-command function
     /// defined earlier in the same execution scope.
     pub is_intra_command_function: bool,
+    /// Structured, language-neutral argument expressions captured for
+    /// non-literal arguments (and 1-arg call receivers) so `guards` can
+    /// evaluate pure knowledge-declared operations without embedding API names
+    /// in the scanner.
+    pub arg_exprs: std::collections::HashMap<usize, ValueExpr>,
 }
 
 impl Cmd {
@@ -150,6 +155,71 @@ pub enum ValueOrigin {
         receiver: Option<Box<ValueOrigin>>,
         arguments: CallArguments,
     },
+    /// The result of applying Python's `/` (`truediv`) operator to two origins.
+    TrueDiv(Box<ValueOrigin>, Box<ValueOrigin>),
+    /// Pure attribute read (`base.attr`) on a tracked origin.
+    Attr {
+        base: Box<ValueOrigin>,
+        attr: String,
+    },
+    /// At least one method call occurred on this binding or a may-alias after
+    /// assignment. Knowledge decides whether the inner producer is immutable.
+    AfterMethod(Box<ValueOrigin>),
+}
+
+impl ValueOrigin {
+    /// Idempotently wraps `self` in [`ValueOrigin::AfterMethod`], leaving
+    /// `Unknown` and already-wrapped origins unchanged.
+    pub fn after_method(self) -> Self {
+        match self {
+            ValueOrigin::Unknown | ValueOrigin::AfterMethod(_) => self,
+            other => ValueOrigin::AfterMethod(Box::new(other)),
+        }
+    }
+}
+
+/// A structural, API-neutral expression tree produced by a scanner for
+/// flow-sensitive local bindings and pure compositions.
+///
+/// The scanner records only syntax and local bindings; `knowledge.toml` and
+/// `guards` assign semantics to callable heads and attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueExpr {
+    /// Immutable string literal.
+    Str(String),
+    /// Static dotted subscript (e.g., `sys.argv[1]`) resolved via `snippet_args`.
+    Indexed(IndexedValueRef),
+    /// String concatenation (`left + right`); fails closed unless both sides evaluate to strings.
+    StrAdd(Box<ValueExpr>, Box<ValueExpr>),
+    /// Unformatted f-string parts with no format spec or conversion (`!r`/`!s`/`!a`).
+    FString(Vec<ValueExpr>),
+    /// Python `/` (`truediv`) composition; evaluates only when at least one operand is a path.
+    TrueDiv(Box<ValueExpr>, Box<ValueExpr>),
+    /// Pure attribute read (`base.attr`), resolved via the producer's `value_attrs`.
+    Attr {
+        base: Box<ValueExpr>,
+        attr: String,
+    },
+    /// Positional-only call with a non-rebound, non-dynamic head and no
+    /// keyword or starred arguments. Evaluated via `knowledge.toml` `value_op`.
+    Call {
+        head: String,
+        receiver: Option<Box<ValueExpr>>,
+        args: Vec<ValueExpr>,
+    },
+    /// At least one method call occurred on this binding or a may-alias after
+    /// assignment. Succeeds during evaluation only when the inner value is immutable.
+    AfterMethod(Box<ValueExpr>),
+}
+
+impl ValueExpr {
+    /// Idempotently wraps `self` in [`ValueExpr::AfterMethod`].
+    pub fn after_method(self) -> Self {
+        match self {
+            ValueExpr::AfterMethod(_) => self,
+            other => ValueExpr::AfterMethod(Box::new(other)),
+        }
+    }
 }
 
 /// What one argument position holds when the scanner structurally observed a
@@ -602,6 +672,7 @@ impl Scan {
             by_reference: false,
             env_assigns,
             is_intra_command_function,
+            arg_exprs: Default::default(),
         });
         self.order.push(order);
         self.input_source.push(input_source);

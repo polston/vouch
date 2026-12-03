@@ -144,6 +144,7 @@ fn evaluates_input_provenance_suppresses_ask_when_code_held() {
         by_reference: false,
         env_assigns: Default::default(),
         is_intra_command_function: false,
+        arg_exprs: Default::default(),
     };
 
     // Direct provenance: stdin read without held code triggers evaluates_input

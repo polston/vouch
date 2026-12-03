@@ -59,6 +59,15 @@
 #   subcommand_paths = [[...]] exact positional command-word paths; either
 #                            this key or subcommands scopes recognition, and
 #                            the two are additive when both are present
+#   immutable_result = true  Python only: the returned object is immutable so
+#                            method calls on a local binding preserve its
+#                            origin and value expression
+#   value_op       = "..."   Python only: pure static value operation evaluated
+#                            by `guards` ("path_construct", "posix_path_construct",
+#                            "windows_path_construct", "path_join",
+#                            "path_join_method", "to_str", or "none" to retract)
+#   value_attrs    = {...}   Python only: pure attribute projections mapped to
+#                            closed operations (e.g. `{ parent = "path_parent" }`)
 #
 # `version` (below) gates this whole file's schema, not a per-entry predicate.
 
@@ -80,7 +89,9 @@
 # for structural sandbox demotion (M2.258).
 # 15 (2026-09-17): conditional program write destinations (`conditional_write`) (M2.139).
 # 17 (2026-09-18): data-driven guard vocabulary declarations (`[[guard]]`) (M2.64).
-version = 17
+# 18 (2026-12-02): Python value-expression evaluation claims (`immutable_result`,
+# `value_op`, `value_attrs`) for static path composition resolution (M2.280).
+version = 18
 
 # ============================================================================
 # GUARD VOCABULARY — data-driven definitions of guarded effects (M2.64)
@@ -1201,7 +1212,7 @@ arg_names = ["path", "mode"]
 # there is no runtime confusion with the shell names of the same spelling.
 [[program]]
 match = [
-  "python:len", "python:isinstance", "python:issubclass", "python:str",
+  "python:len", "python:isinstance", "python:issubclass",
   "python:int", "python:float", "python:bool", "python:list", "python:dict",
   "python:tuple", "python:set", "python:frozenset", "python:any",
   "python:all", "python:sum", "python:abs", "python:round", "python:zip",
@@ -1210,6 +1221,15 @@ match = [
   "python:bin", "python:format", "python:hash", "python:input",
   "python:exit", "python:quit", "python:next",
 ]
+
+# Pure string conversion, zero filesystem access. Split from the general
+# builtin block so only `python:str` carries `value_op = "to_str"` and
+# `immutable_result = true`.
+[[program]]
+match = ["python:str"]
+produces = ["data"]
+immutable_result = true
+value_op = "to_str"
 
 # The higher-order builtins the group above fenced off. M2.86 excluded these
 # because a callable handed to them was invisible; M2.89 records the
@@ -1428,9 +1448,14 @@ produces = ["data"]
 # they are held back for curation reasons, stated in the exclusion list
 # above, not because reading disqualifies a name.
 [[program]]
+match = ["python:os.path.join"]
+produces = ["data"]
+immutable_result = true
+value_op = "path_join"
+
+[[program]]
 match = [
-  "python:os.path.join", "python:os.path.dirname",
-  "python:os.path.basename", "python:os.path.relpath",
+  "python:os.path.dirname", "python:os.path.basename", "python:os.path.relpath",
 ]
 produces = ["data"]
 
@@ -1440,14 +1465,38 @@ produces = ["data"]
 match = ["python:os.environ.get", "python:os.environ.copy", "python:os.getenv"]
 produces = ["data"]
 
-# Pure construction of Path objects in memory. No filesystem access, process movement, or execution.
+# Pure construction of Path objects in memory. No filesystem access, process
+# movement, or execution. Split by path flavor so PosixPath and WindowsPath
+# enforce exact CPython flavor rules independent of the host OS.
 [[program]]
-match = [
-  "python:pathlib.Path", "python:pathlib.PurePath", "python:pathlib.PosixPath",
-  "python:pathlib.WindowsPath", "python:pathlib.PurePosixPath", "python:pathlib.PureWindowsPath",
-  "python:Path",
-]
-produces = ["data"]
+match = ["python:pathlib.Path", "python:pathlib.PurePath", "python:Path"]
+produces = ["path", "data"]
+immutable_result = true
+value_op = "path_construct"
+value_attrs = { parent = "path_parent" }
+
+[[program]]
+match = ["python:pathlib.PosixPath", "python:pathlib.PurePosixPath"]
+produces = ["path", "data"]
+immutable_result = true
+value_op = "posix_path_construct"
+value_attrs = { parent = "path_parent" }
+
+[[program]]
+match = ["python:pathlib.WindowsPath", "python:pathlib.PureWindowsPath"]
+produces = ["path", "data"]
+immutable_result = true
+value_op = "windows_path_construct"
+value_attrs = { parent = "path_parent" }
+
+# Pure path composition on a proven Path receiver. Zero filesystem access.
+[[program]]
+match = ["python:.joinpath"]
+receiver_from = ["path"]
+produces = ["path", "data"]
+immutable_result = true
+value_op = "path_join_method"
+value_attrs = { parent = "path_parent" }
 
 # Reading from file paths. Reading is not gated by vouch; returns in-memory text/bytes data.
 [[program]]

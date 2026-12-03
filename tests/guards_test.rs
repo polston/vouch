@@ -679,6 +679,7 @@ fn cmd(head: &str, args: &[&str]) -> vouch::syntax::Cmd {
         env_assigns: Default::default(),
         is_intra_command_function: false,
         expandable_args: Default::default(),
+        arg_exprs: Default::default(),
     }
 }
 

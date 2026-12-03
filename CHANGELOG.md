@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.70.0 (2026-12-03)
+
+
+### Features
+
+* **Resolve Python local path variables and pure path compositions (pathlib.Path, slash operator, .joinpath, os.path.join, str, and .parent) against write, protected-path, and os.chdir policy via knowledge schema v18 (immutable_result, value_op, value_attrs) while keeping conditional, mutated, unknown-receiver, symlink-escape, and shell-metacharacter paths fail-closed**
+  - **Problem & Explanation:** Resolve Python local path variables and pure path compositions (pathlib.Path, slash operator, .joinpath, os.path.join, str, and .parent) against write, protected-path, and os.chdir policy via knowledge schema v18 (immutable_result, value_op, value_attrs) while keeping conditional, mutated, unknown-receiver, symlink-escape, and shell-metacharacter paths fail-closed.
+  - **Example Scenario:** Verified through automated test suite and regression coverage.
+  - **Delta:**
+    - *Configuration Delta:* Unchanged.
+    - *Behavior Contrast:* Before: unmodeled or unhandled. After: evaluated and enforced according to updated specification.
+
 ## 0.69.0 (2026-11-26)
 
 

@@ -95,6 +95,7 @@ fn snippet_for(p: &vouch::guards::Program, name: &str, argless: bool) -> String 
     };
     if let Some(method) = bare.strip_prefix('.') {
         let receiver = match p.receiver_from.as_deref() {
+            Some(tags) if tags.iter().any(|tag| tag == "path") => "Path('C:/work/origin.txt')",
             Some(tags) if tags.iter().any(|tag| tag == "data") => "{}",
             Some(tags) if tags.iter().any(|tag| tag == "file_handle") => "open('C:/work/origin.txt', 'w')",
             _ => "x",

@@ -244,6 +244,20 @@ const VALID_POSITIONAL_WRITE_TAKES: &[&str] = &["first", "last"];
 /// The closed set `Program::capabilities` and `SubCapability::capabilities` may hold.
 pub const VALID_CAPABILITIES: &[&str] = &["network", "external_paths", "daemon"];
 
+/// The closed set `Program::value_op` may hold, unset excepted (`"none"` retracts).
+const VALID_VALUE_OPS: &[&str] = &[
+    "none",
+    "path_construct",
+    "posix_path_construct",
+    "windows_path_construct",
+    "path_join",
+    "path_join_method",
+    "to_str",
+];
+
+/// The closed set `Program::value_attrs` values may hold.
+const VALID_VALUE_ATTR_OPS: &[&str] = &["path_parent"];
+
 /// The ASCII parameter-name grammar shared by Python keyword claims.
 fn is_parameter_name(name: &str) -> bool {
     name.chars()
@@ -417,7 +431,10 @@ fn scope_of(languages: &[String]) -> HashSet<String> {
 /// Conditional program write destinations (`conditional_write`) take it to 15 (M2.139).
 ///
 /// Data-driven guard vocabulary declaration (`[[guard]]`) takes it to 17 (M2.64).
-pub const KNOWLEDGE_SCHEMA_VERSION: u32 = 17;
+///
+/// Pure Python value-expression declarations (`immutable_result`, `value_op`,
+/// `value_attrs`) take it to 18 (M2.280).
+pub const KNOWLEDGE_SCHEMA_VERSION: u32 = 18;
 
 /// Semantic checks `deny_unknown_fields` cannot express: a `takes` value
 /// outside the closed set, a `run_dir_flags` entry that is not also in
@@ -1031,6 +1048,58 @@ pub(crate) fn validate(kb: &Knowledge) -> Result<(), String> {
                 if !is_parameter_name(tag) {
                     return Err(format!(
                         "[[program]] {:?}: {field} entry {tag:?} is not a valid identifier",
+                        prog.match_names
+                    ));
+                }
+            }
+        }
+        let all_python = !prog.match_names.is_empty()
+            && prog.match_names.iter().all(|n| n.starts_with("python:"));
+        if prog.immutable_result.is_some() && !all_python {
+            return Err(format!(
+                "[[program]] {:?}: immutable_result applies only to `python:` entries",
+                prog.match_names
+            ));
+        }
+        if let Some(op) = prog.value_op.as_deref() {
+            if !all_python {
+                return Err(format!(
+                    "[[program]] {:?}: value_op applies only to `python:` entries",
+                    prog.match_names
+                ));
+            }
+            if !VALID_VALUE_OPS.contains(&op) {
+                return Err(format!(
+                    "[[program]] {:?}: value_op = {op:?}, which must be one of {VALID_VALUE_OPS:?}",
+                    prog.match_names
+                ));
+            }
+            if op == "path_join_method"
+                && !prog.match_names.iter().all(|n| n.starts_with("python:."))
+            {
+                return Err(format!(
+                    "[[program]] {:?}: value_op = \"path_join_method\" requires method-shaped `python:.<name>` entries",
+                    prog.match_names
+                ));
+            }
+        }
+        if let Some(attrs) = prog.value_attrs.as_ref() {
+            if !all_python {
+                return Err(format!(
+                    "[[program]] {:?}: value_attrs applies only to `python:` entries",
+                    prog.match_names
+                ));
+            }
+            for (attr, op) in attrs {
+                if !is_parameter_name(attr) {
+                    return Err(format!(
+                        "[[program]] {:?}: value_attrs key {attr:?} is not a valid identifier",
+                        prog.match_names
+                    ));
+                }
+                if !VALID_VALUE_ATTR_OPS.contains(&op.as_str()) {
+                    return Err(format!(
+                        "[[program]] {:?}: value_attrs[{attr:?}] = {op:?}, which must be one of {VALID_VALUE_ATTR_OPS:?}",
                         prog.match_names
                     ));
                 }
@@ -1919,6 +1988,15 @@ fn overlay(base: &mut Program, mine: &Program) {
     }
     if mine.receiver_from.is_some() {
         base.receiver_from = mine.receiver_from.clone();
+    }
+    if mine.immutable_result.is_some() {
+        base.immutable_result = mine.immutable_result;
+    }
+    if mine.value_op.is_some() {
+        base.value_op = mine.value_op.clone();
+    }
+    if mine.value_attrs.is_some() {
+        base.value_attrs = mine.value_attrs.clone();
     }
     if mine.case_sensitive_flags.is_some() {
         base.case_sensitive_flags = mine.case_sensitive_flags;

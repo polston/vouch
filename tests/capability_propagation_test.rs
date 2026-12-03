@@ -143,6 +143,7 @@ fn extensible_custom_capability_emitter() {
         by_reference: false,
         env_assigns: Default::default(),
         is_intra_command_function: false,
+        arg_exprs: Default::default(),
     };
     let occ = Occurrence {
         cmd,
@@ -177,6 +178,7 @@ fn extensible_custom_capability_emitter() {
         by_reference: false,
         env_assigns: Default::default(),
         is_intra_command_function: false,
+        arg_exprs: Default::default(),
     };
     let curl_caps = capabilities_for_cmd(kb, &curl_cmd, "bash");
     assert!(curl_caps.network);

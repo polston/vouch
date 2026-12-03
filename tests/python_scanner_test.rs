@@ -673,5 +673,14 @@ fn a_named_receiver_is_invalidated_after_a_method_may_mutate_it() {
     let scan = parse("import json\npayload = json.loads('{}')\npayload.clear()\npayload.get('name')").unwrap();
     let get = scan.commands.iter().find(|cmd| cmd.head == "python:.get").unwrap();
 
-    assert_eq!(get.receiver_origin, ValueOrigin::Unknown);
+    assert!(
+        matches!(get.receiver_origin, ValueOrigin::AfterMethod(_)),
+        "expected AfterMethod wrapper on receiver after method call, got {:?}",
+        get.receiver_origin
+    );
+    let kb = vouch::guards::in_effect();
+    assert!(
+        !vouch::guards::recognises(kb, get, "python", true),
+        "mutable json.loads receiver must still be rejected by guards after method call"
+    );
 }
